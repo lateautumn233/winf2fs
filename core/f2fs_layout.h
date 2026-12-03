@@ -54,6 +54,10 @@ typedef uint64_t f2fs_u64;
 #define CP_ERROR_FLAG            0x00000008u
 #define CP_COMPACT_SUM_FLAG      0x00000004u
 #define CP_UMOUNT_FLAG           0x00000001u
+#define CP_FSCK_FLAG             0x00000010u
+#define CP_DISABLED_FLAG         0x00001000u
+#define CP_DISABLED_QUICK_FLAG   0x00002000u
+#define CP_RESIZEFS_FLAG         0x00004000u
 #define CP_CHKSUM_OFFSET         (F2FS_BLKSIZE - 4u)
 
 /* inode i_inline bits */

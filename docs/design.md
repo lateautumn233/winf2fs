@@ -21,11 +21,11 @@ f2fs 的元数据也被 HWKM 包装密钥加密。本项目先完成"不加密 f
 winf2fs/
   build.sh            统一构建入口（默认构建并签名 | nosign | host）
   core/               可移植 f2fs 只读核心（无 libc，宿主与内核共用）
-  driver/sys/         Windows 文件系统驱动 f2fs.sys
+  driver/sys/         Windows 文件系统驱动 f2fs.sys（write.c 为原地写）
   driver/ctl/         客户机工具 f2fsctl.exe（读日志、准备卸载）
   tests/image/        测试镜像生成（mkimage.sh / populate.sh / manifest.py）
-  tests/host/         宿主侧核心库测试（walk.c + run.py）
-  tests/guest/        客户机内校验脚本
+  tests/host/         宿主侧核心库测试（walk.c + run.py）、写测试的宿主检查 check_write.py
+  tests/guest/        客户机测试：verify.c/run.sh 只读校验、writetest.c/write.sh 原地写、exec/ 可执行文件
   tools/              vmdisk.py（VM 挂盘）、deploy.sh（部署到客户机）
   docs/               plan.md 计划 / progress.md 进度 / design.md 本文
   build/              产物（不入库）
@@ -95,9 +95,31 @@ winf2fs/
 - 卸卷：FsRtlNotifyCleanupAll → 对每个 FCB MmFlushImageSection + CcPurgeCacheSection（期间给
   open_files 加 1，防止由此触发的 close 把 VCB 删掉）→ 给真实设备换上新 VPB。最后一个文件对象关闭时
   删 VCB，同时释放换下来的旧 VPB。
-- 只读卷：写类请求返回 STATUS_MEDIA_WRITE_PROTECTED；`System Volume Information` 的创建请求被拒是正常日志。
+- 只读卷（InPlaceWrite=0）：写类请求返回 STATUS_MEDIA_WRITE_PROTECTED，卷属性带 FILE_READ_ONLY_VOLUME；
+  `System Volume Information` 的创建请求被拒是正常日志。
 
-## 7. 测试环境
+## 7. 原地写（write.c）
+
+- 开关（服务键 `HKLM\SYSTEM\CurrentControlSet\Services\f2fs`，DWORD，每次挂载读）：
+  `InPlaceWrite` 0 只读 / 1 只写 pinned 文件 / 2 任何普通文件；`Trace` 1 记录每个 create 和 set information。
+- 卷可写的前提：checkpoint 有 CP_UMOUNT 且没有 ERROR/FSCK/DISABLED/DISABLED_QUICK/RESIZEFS。
+  原因：不干净的卷 Linux 下次挂载会从比 checkpoint 新的 node 块 roll-forward fsync 过的数据，
+  本驱动只看 checkpoint，既读不到那些数据也不能和它们竞争。
+- 文件可写（f2fs_fcb_writable）：普通文件、非 inline、未加密 / 压缩、非 verity，策略 1 时还要 pinned。
+  可写文件的 create 才授予写权限；覆盖 / 替换 / 删除创建始终拒绝。
+- 每次写先 check_allocated：区间内所有块都要有真实地址（洞、NEW_ADDR 拒绝）——缓存写也在进缓存前检查，
+  否则脏页永远写不回去。非分页写不能越过 i_size（STATUS_DISK_FULL）；分页写可到最后一块的末尾。
+- 非缓存写要求扇区对齐；物理偏移 = 块地址 × 4096 + 块内偏移，按 bmap 的连续区段一个 IRP，
+  数据来自原请求 MDL 的部分 MDL（与读一样不能对分页 MDL 重新探测锁页）。非分页的非缓存写先对该区间
+  CcFlushCache + CcPurgeCacheSection，保持缓存一致。
+- set information：位置照常；可写文件上 Basic 接受不落盘，EndOfFile 等于当前大小、Allocation /
+  ValidDataLength 不超过现有值时成功，否则 STATUS_DISK_FULL；其余写保护。
+- 回写时机：FLUSH_BUFFERS（文件或整卷 + 设备 flush）、卸卷（先刷再 purge）、关机通知（所有可写卷）。
+- vhdmp 需要的 FSCTL：QUERY_FILE_REGIONS、MARK_HANDLE（成功）；TRIM / OFFLOAD_WRITE /
+  VIRTUAL_STORAGE_QUERY_PROPERTY / IS_FILE_ON_CSV_VOLUME 返回不支持。VHDX 必须预分配好、大小就是
+  vhdmp 期望的大小（它会尝试截掉尾部空白）。
+
+## 8. 测试环境
 
 - 宿主：`tests/image/mkimage.sh` 用 loop 设备 + 内核 f2fs 生成镜像和清单，`fsck.f2fs` 校验。
 - 客户机：`tools/vmdisk.py push/attach` 把镜像放到手机 `/data/media/0/DroidVM/winf2fs/f2fs-test.img`，
@@ -109,6 +131,9 @@ winf2fs/
   （同 inode 原地覆盖，crosvm 一直开着这个文件）→ `-IsOffline $false`。普通 `push` 是 mv 换 inode，要重启 VM。
 - 内存压力：客户机里起一个 PowerShell 分配并触碰"空闲内存 + 1 GB"，逼 modified page writer 扫脏页；
   映射/分页路径的 MDL 问题平时不一定暴露，这样能复现。
+- 写测试：`tests/guest/write.sh` 自带推新镜像、切换 InPlaceWrite、拉回镜像和宿主检查
+  （`tests/host/check_write.py`，需要 sudo、qemu-img、ntfs3/ntfs-3g）。它会改写手机上的测试盘，
+  之后再跑只读校验前要重新推镜像（`push --live`）。`vmdisk.py pull IMG` 拉回测试盘（先脱机）。
 - 客户机校验：`tests/guest/run.sh` 编 verify.exe、把清单转成 TSV 拷进客户机、按卷标找盘符逐项比对；
   `VERIFY_VERBOSE=1 VERIFY_TAIL="n +1"` 逐项打印，用来定位挂起的条目。
 - Driver Verifier：`VERIFIER=1 tools/deploy.sh`；池统计用 `verifier /query`，稳态应只剩真实设备上的

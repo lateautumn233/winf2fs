@@ -70,6 +70,10 @@ static NTSTATUS fs_device_dispatch(PDEVICE_OBJECT dev, PIRP irp, PIO_STACK_LOCAT
         return f2fs_complete(irp, STATUS_SUCCESS, 0);
     case IRP_MJ_FILE_SYSTEM_CONTROL:
         return f2fs_fs_control(dev, irp);
+    case IRP_MJ_SHUTDOWN:
+        /* registered with IoRegisterShutdownNotification: write back writable volumes */
+        f2fs_shutdown_flush();
+        return f2fs_complete(irp, STATUS_SUCCESS, 0);
     default:
         return f2fs_complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
@@ -90,7 +94,7 @@ static NTSTATUS volume_dispatch(PDEVICE_OBJECT dev, PIRP irp, PIO_STACK_LOCATION
     case IRP_MJ_READ:
         return f2fs_irp_read(vcb, irp);
     case IRP_MJ_WRITE:
-        return f2fs_complete(irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+        return f2fs_irp_write(vcb, irp);
     case IRP_MJ_QUERY_INFORMATION:
         return f2fs_query_information(vcb, irp);
     case IRP_MJ_SET_INFORMATION:
@@ -112,6 +116,7 @@ static NTSTATUS volume_dispatch(PDEVICE_OBJECT dev, PIRP irp, PIO_STACK_LOCATION
     case IRP_MJ_PNP:
         return f2fs_pnp(vcb, irp);
     case IRP_MJ_FLUSH_BUFFERS:
+        return f2fs_flush_buffers(vcb, irp);
     case IRP_MJ_SHUTDOWN:
         return f2fs_complete(irp, STATUS_SUCCESS, 0);
     case IRP_MJ_QUERY_EA:
@@ -153,6 +158,8 @@ static void f2fs_unload(PDRIVER_OBJECT driver)
     UNREFERENCED_PARAMETER(driver);
     F2LOG("unload");
     if (g_f2fs.fs_device) {
+        if (g_f2fs.shutdown_registered)
+            IoUnregisterShutdownNotification(g_f2fs.fs_device);
         if (g_f2fs.fs_registered)
             IoUnregisterFileSystem(g_f2fs.fs_device);
         IoDeleteDevice(g_f2fs.fs_device);
@@ -160,6 +167,9 @@ static void f2fs_unload(PDRIVER_OBJECT driver)
     IoDeleteSymbolicLink(&link);
     if (g_f2fs.ctl_device)
         IoDeleteDevice(g_f2fs.ctl_device);
+    ExDeleteResourceLite(&g_f2fs.vcbs_lock);
+    if (g_f2fs.registry_path.Buffer)
+        ExFreePoolWithTag(g_f2fs.registry_path.Buffer, F2FS_POOL_TAG);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
@@ -169,10 +179,19 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     UNICODE_STRING link = RTL_CONSTANT_STRING(F2FS_CTL_SYMLINK_NAME);
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(registry);
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     f2fs_log_init();
     g_f2fs.driver = driver;
+    ExInitializeResourceLite(&g_f2fs.vcbs_lock);
+    InitializeListHead(&g_f2fs.vcbs);
+    /* keep the service key (NUL-terminated) for the per-mount InPlaceWrite lookup */
+    g_f2fs.registry_path.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, registry->Length + sizeof(WCHAR),
+                                                  F2FS_POOL_TAG);
+    if (g_f2fs.registry_path.Buffer) {
+        g_f2fs.registry_path.MaximumLength = registry->Length + sizeof(WCHAR);
+        RtlCopyUnicodeString(&g_f2fs.registry_path, registry);
+        g_f2fs.registry_path.Buffer[registry->Length / sizeof(WCHAR)] = 0;
+    }
 
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         driver->MajorFunction[i] = f2fs_dispatch;
@@ -191,6 +210,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     status = IoCreateDevice(driver, 0, &fs_name, FILE_DEVICE_DISK_FILE_SYSTEM, 0, FALSE, &g_f2fs.fs_device);
     if (!NT_SUCCESS(status))
         goto fail;
+    status = IoRegisterShutdownNotification(g_f2fs.fs_device);
+    if (!NT_SUCCESS(status))
+        goto fail;
+    g_f2fs.shutdown_registered = TRUE;
     IoRegisterFileSystem(g_f2fs.fs_device);
     g_f2fs.fs_registered = TRUE;
 

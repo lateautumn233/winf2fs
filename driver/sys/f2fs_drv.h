@@ -48,6 +48,11 @@ struct f2fs_global {
     PDEVICE_OBJECT ctl_device;     /* \Device\F2fsCtl, log and control IOCTLs */
     volatile LONG mounted_volumes;
     BOOLEAN fs_registered;
+    BOOLEAN shutdown_registered;
+    BOOLEAN trace;                 /* Trace (DWORD under the service key): log every create */
+    UNICODE_STRING registry_path;  /* service key, for the InPlaceWrite value */
+    ERESOURCE vcbs_lock;           /* vcbs list (shutdown flush) */
+    LIST_ENTRY vcbs;
     FAST_IO_DISPATCH fast_io;
     CACHE_MANAGER_CALLBACKS cc_callbacks;
 };
@@ -90,8 +95,17 @@ typedef struct _F2FS_CCB {
     ULONGLONG dir_pos;            /* f2fs_readdir resume cursor */
 } F2FS_CCB;
 
+/* InPlaceWrite (DWORD under the service key), read at every mount */
+enum f2fs_write_policy {
+    F2FS_WRITE_NONE = 0,     /* read-only volume (default) */
+    F2FS_WRITE_PINNED = 1,   /* overwrite allocated blocks of pinned files only */
+    F2FS_WRITE_ANY = 2,      /* overwrite allocated blocks of any plain regular file */
+};
+
 struct _F2FS_VCB {
     USHORT node_type;
+    LIST_ENTRY global_link;       /* in g_f2fs.vcbs */
+    ULONG write_policy;           /* enum f2fs_write_policy, NONE unless the checkpoint is clean */
     PDEVICE_OBJECT volume_device; /* our volume device object; the VCB is its extension */
     PDEVICE_OBJECT target;        /* device the volume is read from (MountVolume.DeviceObject) */
     PDEVICE_OBJECT real_device;   /* vpb->RealDevice */
@@ -125,7 +139,8 @@ void *f2fs_alloc(SIZE_T size);
 void f2fs_free(void *p);
 NTSTATUS f2fs_status(int core_err);
 NTSTATUS f2fs_device_read(PDEVICE_OBJECT dev, ULONGLONG offset, void *buf, ULONG len);
-NTSTATUS f2fs_device_read_mdl(PDEVICE_OBJECT dev, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len);
+NTSTATUS f2fs_device_rw_mdl(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len);
+NTSTATUS f2fs_device_flush(PDEVICE_OBJECT dev);
 NTSTATUS f2fs_device_ioctl(PDEVICE_OBJECT dev, ULONG code, void *in, ULONG in_len, void *out, ULONG out_len);
 void *f2fs_map_user_buffer(PIRP irp, ULONG len, LOCK_OPERATION op, NTSTATUS *status);
 NTSTATUS f2fs_complete(PIRP irp, NTSTATUS status, ULONG_PTR info);
@@ -147,10 +162,17 @@ F2FS_CCB *f2fs_ccb_alloc(PCUNICODE_STRING path);
 void f2fs_ccb_free(F2FS_CCB *ccb);
 ULONG f2fs_inode_attributes(const struct f2fs_inode_info *ii, ULONG *reparse_tag);
 
+/* write.c */
+NTSTATUS f2fs_irp_write(F2FS_VCB *vcb, PIRP irp);
+NTSTATUS f2fs_flush_buffers(F2FS_VCB *vcb, PIRP irp);
+BOOLEAN f2fs_fcb_writable(const F2FS_VCB *vcb, const F2FS_FCB *fcb);
+
 /* fsctl.c */
 NTSTATUS f2fs_fs_control(PDEVICE_OBJECT dev, PIRP irp);
 NTSTATUS f2fs_pnp(F2FS_VCB *vcb, PIRP irp);
 void f2fs_vcb_try_teardown(F2FS_VCB *vcb);
+void f2fs_vcb_flush(F2FS_VCB *vcb, BOOLEAN purge);
+void f2fs_shutdown_flush(void);
 
 /* create.c */
 NTSTATUS f2fs_create(F2FS_VCB *vcb, PIRP irp);

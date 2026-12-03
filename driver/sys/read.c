@@ -53,7 +53,7 @@ static NTSTATUS read_extents(F2FS_VCB *vcb, F2FS_FCB *fcb, LONGLONG off, ULONG w
             if (!addr) {
                 RtlZeroMemory(buf + pos, bytes);
             } else {
-                status = f2fs_device_read_mdl(vcb->target, (ULONGLONG)addr * F2FS_BLKSIZE, mdl, pos, bytes);
+                status = f2fs_device_rw_mdl(vcb->target, IRP_MJ_READ, (ULONGLONG)addr * F2FS_BLKSIZE, mdl, pos, bytes);
                 if (!NT_SUCCESS(status)) {
                     F2LOG("ino %u device read of block %u+%lu failed %#x", fcb->ii.ino, addr, blocks, status);
                     break;
@@ -78,7 +78,6 @@ static NTSTATUS read_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, LONGLONG 
     buf = f2fs_map_user_buffer(irp, len, IoWriteAccess, &status);
     if (!NT_SUCCESS(status))
         return status;
-    /* without an MDL (kernel caller, no direct I/O) read_extents uses the bounce path only */
     status = read_extents(vcb, fcb, off, want, irp->MdlAddress, buf);
     if (!NT_SUCCESS(status))
         return status;

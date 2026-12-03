@@ -175,6 +175,15 @@ NTSTATUS f2fs_query_information(F2FS_VCB *vcb, PIRP irp)
         fill_standard(fcb, (FILE_STANDARD_INFORMATION *)buf);
         info = sizeof(FILE_STANDARD_INFORMATION);
         break;
+    case FileStandardLinkInformation: {
+        FILE_STANDARD_LINK_INFORMATION *l = (FILE_STANDARD_LINK_INFORMATION *)buf;
+        NEED(sizeof(*l));
+        l->NumberOfAccessibleLinks = l->TotalNumberOfLinks = fcb->ii.links ? fcb->ii.links : 1;
+        l->DeletePending = FALSE;
+        l->Directory = f2fs_is_dir(&fcb->ii) ? TRUE : FALSE;
+        info = sizeof(*l);
+        break;
+    }
     case FileInternalInformation:
         NEED(sizeof(FILE_INTERNAL_INFORMATION));
         ((FILE_INTERNAL_INFORMATION *)buf)->IndexNumber.QuadPart = fcb->ii.ino;
@@ -265,6 +274,7 @@ NTSTATUS f2fs_query_information(F2FS_VCB *vcb, PIRP irp)
         info = sizeof(FILE_CASE_SENSITIVE_INFORMATION);
         break;
     default:
+        F2LOG("unsupported query information class %d", (int)sp->Parameters.QueryFile.FileInformationClass);
         status = STATUS_INVALID_PARAMETER;
         break;
     }
@@ -272,20 +282,65 @@ NTSTATUS f2fs_query_information(F2FS_VCB *vcb, PIRP irp)
     return f2fs_complete(irp, status, info);
 }
 
+/*
+ * Set information. Only the file position really changes. On files open for in-place writes, requests
+ * that would leave the file as it is succeed without touching the disk (timestamps are not stored,
+ * sizes must stay); everything else is write-protected.
+ */
 NTSTATUS f2fs_set_information(F2FS_VCB *vcb, PIRP irp)
 {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     PFILE_OBJECT fo = sp->FileObject;
+    F2FS_FCB *fcb = (F2FS_FCB *)fo->FsContext;
+    FILE_INFORMATION_CLASS cls = sp->Parameters.SetFile.FileInformationClass;
+    void *buf = irp->AssociatedIrp.SystemBuffer;
+    ULONG len = sp->Parameters.SetFile.Length;
+    NTSTATUS status = STATUS_MEDIA_WRITE_PROTECTED;
 
-    UNREFERENCED_PARAMETER(vcb);
-    if (sp->Parameters.SetFile.FileInformationClass == FilePositionInformation) {
-        FILE_POSITION_INFORMATION *p = (FILE_POSITION_INFORMATION *)irp->AssociatedIrp.SystemBuffer;
-        if (sp->Parameters.SetFile.Length < sizeof(*p))
+    if (cls == FilePositionInformation) {
+        FILE_POSITION_INFORMATION *p = (FILE_POSITION_INFORMATION *)buf;
+        if (len < sizeof(*p))
             return f2fs_complete(irp, STATUS_INVALID_PARAMETER, 0);
         fo->CurrentByteOffset = p->CurrentByteOffset;
         return f2fs_complete(irp, STATUS_SUCCESS, 0);
     }
-    return f2fs_complete(irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+    if (!f2fs_fcb_writable(vcb, fcb)) {
+        F2LOG("ino %u: set information class %d refused", fcb->ii.ino, (int)cls);
+        return f2fs_complete(irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+    }
+    switch (cls) {
+    case FileBasicInformation:
+        /* timestamps and attributes are not written; accept so that copy tools and vhdmp go on */
+        status = len < sizeof(FILE_BASIC_INFORMATION) ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+        break;
+    case FileEndOfFileInformation:
+        if (len < sizeof(FILE_END_OF_FILE_INFORMATION))
+            status = STATUS_INVALID_PARAMETER;
+        else
+            status = ((FILE_END_OF_FILE_INFORMATION *)buf)->EndOfFile.QuadPart == fcb->header.FileSize.QuadPart
+                         ? STATUS_SUCCESS : STATUS_DISK_FULL;
+        break;
+    case FileAllocationInformation:
+        if (len < sizeof(FILE_ALLOCATION_INFORMATION))
+            status = STATUS_INVALID_PARAMETER;
+        else
+            status = ((FILE_ALLOCATION_INFORMATION *)buf)->AllocationSize.QuadPart <=
+                     fcb->header.AllocationSize.QuadPart ? STATUS_SUCCESS : STATUS_DISK_FULL;
+        break;
+    case FileValidDataLengthInformation:
+        if (len < sizeof(FILE_VALID_DATA_LENGTH_INFORMATION))
+            status = STATUS_INVALID_PARAMETER;
+        else
+            status = ((FILE_VALID_DATA_LENGTH_INFORMATION *)buf)->ValidDataLength.QuadPart <=
+                     fcb->header.FileSize.QuadPart ? STATUS_SUCCESS : STATUS_DISK_FULL;
+        break;
+    default:
+        break;
+    }
+    if (!NT_SUCCESS(status) || g_f2fs.trace)
+        F2LOG("ino %u: set information class %d (%lld) -> %#x", fcb->ii.ino, (int)cls,
+              len >= sizeof(LONGLONG) && cls != FileBasicInformation ? *(LONGLONG *)buf : 0LL, status);
+    return f2fs_complete(irp, status, 0);
 }
 
 /* ---------- volume information ---------- */
@@ -359,7 +414,9 @@ NTSTATUS f2fs_query_volume_information(F2FS_VCB *vcb, PIRP irp)
         if (len < fixed)
             return f2fs_complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
         a->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
-                                  FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_HARD_LINKS;
+                                  FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_HARD_LINKS;
+        if (vcb->write_policy == F2FS_WRITE_NONE)
+            a->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
         a->MaximumComponentNameLength = F2FS_NAME_LEN;
         a->FileSystemNameLength = name;
         if (fixed + name > len) {

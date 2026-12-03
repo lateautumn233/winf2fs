@@ -75,12 +75,13 @@ NTSTATUS f2fs_device_read(PDEVICE_OBJECT dev, ULONGLONG offset, void *buf, ULONG
 }
 
 /*
- * Read len bytes at offset into the pages of an existing MDL, starting mdl_off bytes into it.
+ * Read (IRP_MJ_READ) or write (IRP_MJ_WRITE) len bytes at offset from/to the pages of an existing MDL,
+ * starting mdl_off bytes into it.
  * The lower device gets a partial MDL of the caller's MDL: the pages are already locked and must not
  * be probed again. Probing paging-read pages for write access marks them dirty, and the modified page
  * writer later bugchecks (0x1A/0x8840) on dirty pages of a read-only image section.
  */
-NTSTATUS f2fs_device_read_mdl(PDEVICE_OBJECT dev, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len)
+NTSTATUS f2fs_device_rw_mdl(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len)
 {
     KEVENT event;
     PIRP irp;
@@ -99,11 +100,12 @@ NTSTATUS f2fs_device_read_mdl(PDEVICE_OBJECT dev, ULONGLONG offset, PMDL mdl, UL
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     irp->MdlAddress = part;
-    irp->Flags = IRP_READ_OPERATION | IRP_NOCACHE;
+    irp->Flags = (major == IRP_MJ_WRITE ? IRP_WRITE_OPERATION : IRP_READ_OPERATION) | IRP_NOCACHE;
     irp->Tail.Overlay.Thread = PsGetCurrentThread();
     sp = IoGetNextIrpStackLocation(irp);
-    sp->MajorFunction = IRP_MJ_READ;
+    sp->MajorFunction = major;
     sp->Flags = SL_OVERRIDE_VERIFY_VOLUME;
+    /* Parameters.Write has the same layout as Parameters.Read */
     sp->Parameters.Read.Length = len;
     sp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)offset;
     KeInitializeEvent(&event, NotificationEvent, FALSE);
@@ -117,6 +119,27 @@ NTSTATUS f2fs_device_read_mdl(PDEVICE_OBJECT dev, ULONGLONG offset, PMDL mdl, UL
     IoFreeIrp(irp);
     MmPrepareMdlForReuse(part);      /* drops a system mapping the lower driver may have made */
     IoFreeMdl(part);
+    return status;
+}
+
+/* Flush the device's write cache (FUA is not used for data writes) */
+NTSTATUS f2fs_device_flush(PDEVICE_OBJECT dev)
+{
+    KEVENT event;
+    PIRP irp;
+    NTSTATUS status;
+
+    irp = IoAllocateIrp(dev->StackSize, FALSE);
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    irp->Tail.Overlay.Thread = PsGetCurrentThread();
+    IoGetNextIrpStackLocation(irp)->MajorFunction = IRP_MJ_FLUSH_BUFFERS;
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    IoSetCompletionRoutine(irp, device_read_done, &event, TRUE, TRUE, TRUE);
+    if (IoCallDriver(dev, irp) == STATUS_PENDING)
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+    status = irp->IoStatus.Status;
+    IoFreeIrp(irp);
     return status;
 }
 
@@ -150,10 +173,8 @@ void *f2fs_map_user_buffer(PIRP irp, ULONG len, LOCK_OPERATION op, NTSTATUS *sta
     if (!len)
         return NULL;
     if (!irp->MdlAddress) {
-        PMDL mdl;
-        if (irp->RequestorMode == KernelMode)
-            return irp->UserBuffer;
-        mdl = IoAllocateMdl(irp->UserBuffer, len, FALSE, FALSE, irp);
+        /* kernel callers get an MDL too: device I/O goes to partial MDLs of irp->MdlAddress */
+        PMDL mdl = IoAllocateMdl(irp->UserBuffer, len, FALSE, FALSE, irp);
         if (!mdl) {
             *status = STATUS_INSUFFICIENT_RESOURCES;
             return NULL;

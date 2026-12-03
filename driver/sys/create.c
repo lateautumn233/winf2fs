@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE on a mounted volume.
- * Read-only: anything that would create, overwrite, delete or write fails with
- * STATUS_MEDIA_WRITE_PROTECTED. Symlinks and other special inodes are reparse points
+ * Nothing is ever created, overwritten or deleted: those fail with STATUS_MEDIA_WRITE_PROTECTED. Write
+ * access is granted only on files that accept in-place writes (f2fs_fcb_writable, see write.c); the
+ * operations themselves then decide (data writes in place, no size or metadata changes). Symlinks and other special inodes are reparse points
  * (IO_REPARSE_TAG_LX_*): opening one without FILE_OPEN_REPARSE_POINT returns STATUS_REPARSE.
  */
 #include "f2fs_drv.h"
@@ -10,11 +11,15 @@
 #define WRITE_ACCESS (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE | \
                       WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD)
 
-/* Grant what was asked (minus write rights, already refused); MAXIMUM_ALLOWED becomes read + execute */
-static ACCESS_MASK grant_access(PACCESS_STATE state, ACCESS_MASK desired)
+/*
+ * Grant what was asked (write rights were refused already unless the file is writable);
+ * MAXIMUM_ALLOWED becomes read + execute, plus write on writable files
+ */
+static ACCESS_MASK grant_access(PACCESS_STATE state, ACCESS_MASK desired, BOOLEAN writable)
 {
     if (desired & MAXIMUM_ALLOWED)
-        desired = (desired & ~(MAXIMUM_ALLOWED | WRITE_ACCESS)) | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        desired = (desired & ~(MAXIMUM_ALLOWED | WRITE_ACCESS)) | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE |
+                  (writable ? FILE_GENERIC_WRITE : 0);
     state->PreviouslyGrantedAccess |= desired;
     state->RemainingDesiredAccess = 0;
     return state->PreviouslyGrantedAccess;
@@ -31,7 +36,7 @@ static NTSTATUS open_volume(F2FS_VCB *vcb, PIRP irp, PIO_STACK_LOCATION sp, ACCE
 
     if (desired & (FILE_WRITE_DATA | FILE_APPEND_DATA))
         return STATUS_MEDIA_WRITE_PROTECTED;
-    granted = grant_access(sp->Parameters.Create.SecurityContext->AccessState, desired);
+    granted = grant_access(sp->Parameters.Create.SecurityContext->AccessState, desired, FALSE);
     if (fcb->handles == 0) {
         IoSetShareAccess(granted, sp->Parameters.Create.ShareAccess, fo, &fcb->share);
     } else {
@@ -185,7 +190,7 @@ NTSTATUS f2fs_create(F2FS_VCB *vcb, PIRP irp)
     ULONG disposition = options >> 24;
     ACCESS_MASK desired = sp->Parameters.Create.SecurityContext->DesiredAccess;
     BOOLEAN case_sensitive = (sp->Flags & SL_CASE_SENSITIVE) != 0;
-    BOOLEAN trailing_slash;
+    BOOLEAN trailing_slash, writable;
     UNICODE_STRING path = { 0, 0, NULL };
     F2FS_FCB *fcb = NULL;
     F2FS_CCB *ccb = NULL;
@@ -229,8 +234,9 @@ NTSTATUS f2fs_create(F2FS_VCB *vcb, PIRP irp)
         status = STATUS_OBJECT_NAME_COLLISION;
         goto out;
     }
+    writable = f2fs_fcb_writable(vcb, fcb);
     if (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE ||
-        (desired & WRITE_ACCESS) || (options & FILE_DELETE_ON_CLOSE)) {
+        ((desired & WRITE_ACCESS) && !writable) || (options & FILE_DELETE_ON_CLOSE)) {
         status = STATUS_MEDIA_WRITE_PROTECTED;
         goto out;
     }
@@ -258,7 +264,7 @@ NTSTATUS f2fs_create(F2FS_VCB *vcb, PIRP irp)
         goto out;
     }
 
-    granted = grant_access(sp->Parameters.Create.SecurityContext->AccessState, desired);
+    granted = grant_access(sp->Parameters.Create.SecurityContext->AccessState, desired, writable);
     if (fcb->handles == 0) {
         IoSetShareAccess(granted, sp->Parameters.Create.ShareAccess, fo, &fcb->share);
     } else {
@@ -279,6 +285,8 @@ NTSTATUS f2fs_create(F2FS_VCB *vcb, PIRP irp)
     fo->Vpb = vcb->vpb;
     if (!(options & FILE_NO_INTERMEDIATE_BUFFERING) && !f2fs_is_dir(&fcb->ii))
         fo->Flags |= FO_CACHE_SUPPORTED;
+    if (options & FILE_WRITE_THROUGH)
+        fo->Flags |= FO_WRITE_THROUGH;
     InterlockedIncrement(&fcb->handles);
     InterlockedIncrement(&vcb->open_handles);
     InterlockedIncrement(&vcb->open_files);
@@ -290,9 +298,10 @@ out:
     if (fcb)
         f2fs_fcb_release(vcb, fcb);
     f2fs_free(path.Buffer);
-    if (status != STATUS_SUCCESS && status != STATUS_REPARSE && status != STATUS_OBJECT_NAME_NOT_FOUND &&
-        status != STATUS_OBJECT_PATH_NOT_FOUND)
-        F2LOG("create \"%wZ\" disposition %lu access %#lx -> %#x", &fo->FileName, disposition, desired, status);
+    if (g_f2fs.trace || (status != STATUS_SUCCESS && status != STATUS_REPARSE &&
+                         status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND))
+        F2LOG("create \"%wZ\" disposition %lu access %#lx share %#x options %#lx -> %#x", &fo->FileName,
+              disposition, desired, sp->Parameters.Create.ShareAccess, options & 0xFFFFFF, status);
     return f2fs_complete(irp, status, irp->IoStatus.Information);
 }
 

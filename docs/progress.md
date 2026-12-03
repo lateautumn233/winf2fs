@@ -4,6 +4,32 @@
 
 ## 2026-12-03
 
+### P4 原地写（VHDX 用）—— 完成
+- 写路径 `driver/sys/write.c`：只覆盖文件已有物理地址的块，区间必须在 i_size 内；非缓存 / 分页写用
+  部分 MDL 直接发给下层，缓存写走 CcCopyWrite（+ write-through 刷盘），可写映射经分页写回写；
+  FLUSH_BUFFERS 刷缓存并下发设备 flush；注册关机通知，关机时回写所有可写卷。inode/NAT/SIT/checkpoint
+  一概不动，mtime 不变。
+- 开关：服务键下 `InPlaceWrite`（0 只读，默认；1 只写 pinned 文件；2 任何普通文件），每次挂载读取，
+  不用重载驱动。另外要求 checkpoint 带 CP_UMOUNT 且无 ERROR/FSCK/DISABLED/RESIZEFS，否则强制只读。
+  永远拒绝：inline、加密、压缩、verity 文件，洞 / NEW_ADDR 块，越过 EOF、改大小、删除、覆盖创建。
+- vhdmp 实测需要：`FSCTL_QUERY_FILE_REGIONS`（报整个文件有效）、`FSCTL_MARK_HANDLE`（直接成功，块本来就不会动）、
+  `FileStandardLinkInformation`；`FSCTL_FILE_LEVEL_TRIM`/`OFFLOAD_WRITE`/`VIRTUAL_STORAGE_QUERY_PROPERTY`/
+  `IS_FILE_ON_CSV_VOLUME` 返回不支持即可（TRIM 绝不能放行）。
+- 端到端 `tests/guest/write.sh`（约 2 分钟）：推新镜像 → writetest.exe（非缓存、非对齐缓存写、可写映射、
+  各种拒绝）→ 两个卷上的 VHDX 各自 attach、GPT+NTFS 格式化、写文件、detach → 拉回镜像 →
+  `tests/host/check_write.py`：两分区 fsck.f2fs 干净、其余 3000+ 项逐字节不变、pinned.bin 正好是原内容
+  加写入的花样、VHDX 过 qemu-img check 且 Linux 读出 Windows 写进 NTFS 的文件哈希一致。全部通过。
+- Driver Verifier 下完成；只读校验回归通过；可写卷带驱动重启干净。
+
+### P4 遇到的问题
+- vhdmp attach 报"磁盘空间不足"：qemu-img 生成的 fixed VHDX 尾部多 4 MiB 空白，vhdmp 要把文件
+  截到 36 MiB，驱动不改大小所以拒绝。测试镜像里直接存成 36 MiB（qemu-img check 仍干净）。
+  真实使用时在 Windows/NTFS 上建好的 VHDX 大小本来就对。
+- f2fs 对 pinned 文件 fallocate 按整 section（2 MiB）分配真实地址，所以 pinned 文件里造不出洞；
+  已有数据的文件 pin 会 EFBIG，往 pinned 文件的洞里写会 EIO（只能先 fallocate 再原地写）。
+  洞 / NEW_ADDR 的拒绝改在 InPlaceWrite=2 下用 sparse-100m / fallocated-zero 测。
+- 日志 `f2fsctl log` 读一次就清空（deploy 会先读掉）；排查 create 问题打开服务键下 `Trace=1`。
+
 ### P3 内存映射与执行 —— 完成
 - 测试镜像加了 `exec/hello.exe` + `exec/helper.dll`（`tests/guest/exec/`，hello 通过导入表加载 helper，
   带重定位和已初始化数据）；`run.sh` 直接从两个 f2fs 卷运行它，退出码 42 才算过。
@@ -71,6 +97,7 @@
 - 手机/VM 状态：手机 adb 用 192.168.1.203:33445；DroidVM daemon 需要先启动 App；adbd 非 root，需 su。
 
 ### 下一步
-- P4：原地写（VHDX 用）。先确认 vhdmp 挂载 VHDX 时对文件系统要的 FSCTL / 信息类。
-- Explorer 图形界面浏览仍未看（需要看屏）。
+- 计划内 P0–P4 全部完成。之后（plan.md "之后"）：手机 userdata 分区（类型 GUID 不是 Basic Data）、
+  metadata 加密、原生启动链。
+- Explorer 图形界面浏览仍未看（需要看屏）；卸载 STOP_PENDING 仍未解决。
 - 卸载 STOP_PENDING 仍未解决（见上）。

@@ -3,9 +3,10 @@
  * IRP_MJ_FILE_SYSTEM_CONTROL (mount, verify, user FSCTLs), dismount, PnP and volume teardown.
  *
  * Dismount: the VCB is marked dismounted (new creates fail) and the real device gets a fresh VPB, so the
- * next access mounts the volume again while file objects of the old mount keep the old VPB. The I/O
- * manager frees the old VPB when its last reference goes; the VCB and its device object are deleted
- * when the last file object of the old mount is closed.
+ * next access mounts the volume again while file objects of the old mount keep the old VPB. Cached
+ * data is written back (writable volumes) and purged so the cache manager lets go of its file objects.
+ * The VCB, its device object and the swapped-out VPB are freed when the last file object of the old
+ * mount is closed.
  */
 #include "f2fs_drv.h"
 
@@ -44,6 +45,51 @@ static const char *core_err_name(int err)
     case F2FS_ENOTF2FS: return "ENOTF2FS";
     default: return "error";
     }
+}
+
+/* A DWORD under the service key (0 when missing); read at every mount so settings change without a reload */
+static ULONG read_dword(PCWSTR name)
+{
+    ULONG value = 0, def = 0;
+    RTL_QUERY_REGISTRY_TABLE table[2];
+
+    if (!g_f2fs.registry_path.Buffer)
+        return 0;
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+    table[0].Name = (PWSTR)name;
+    table[0].EntryContext = &value;
+    table[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+    table[0].DefaultData = &def;
+    table[0].DefaultLength = sizeof(def);
+    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, g_f2fs.registry_path.Buffer, table, NULL, NULL)))
+        return 0;
+    return value;
+}
+
+/* InPlaceWrite: enum f2fs_write_policy */
+static ULONG read_write_policy(void)
+{
+    ULONG value = read_dword(L"InPlaceWrite");
+    return value <= F2FS_WRITE_ANY ? value : F2FS_WRITE_NONE;
+}
+
+/*
+ * Writes need a cleanly unmounted volume: after an unclean shutdown Linux rolls fsync'ed data forward
+ * from node blocks newer than the checkpoint, which this driver neither sees nor may race with.
+ */
+static ULONG volume_write_policy(const struct f2fs_volume *vol)
+{
+    ULONG policy = read_write_policy();
+    const ULONG bad = CP_ERROR_FLAG | CP_FSCK_FLAG | CP_DISABLED_FLAG | CP_DISABLED_QUICK_FLAG | CP_RESIZEFS_FLAG;
+
+    if (policy == F2FS_WRITE_NONE)
+        return policy;
+    if (!(vol->ckpt_flags & CP_UMOUNT_FLAG) || (vol->ckpt_flags & bad)) {
+        F2LOG("InPlaceWrite=%lu ignored: checkpoint flags %#x (needs a clean unmount)", policy, vol->ckpt_flags);
+        return F2FS_WRITE_NONE;
+    }
+    return policy;
 }
 
 static NTSTATUS mount_volume(PIRP irp, PIO_STACK_LOCATION sp)
@@ -132,24 +178,31 @@ static NTSTATUS mount_volume(PIRP irp, PIO_STACK_LOCATION sp)
         RtlCopyMemory(vpb->VolumeLabel, vcb->vol.volume_name, n * sizeof(WCHAR));
         vpb->VolumeLabelLength = n * sizeof(WCHAR);
     }
+    vcb->write_policy = volume_write_policy(&vcb->vol);
+    g_f2fs.trace = read_dword(L"Trace") != 0;           /* log every create (debugging) */
     vcb->vpb = vpb;
     vpb->DeviceObject = vdo;
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&g_f2fs.vcbs_lock, TRUE);
+    InsertTailList(&g_f2fs.vcbs, &vcb->global_link);
+    ExReleaseResourceLite(&g_f2fs.vcbs_lock);
+    KeLeaveCriticalRegion();
     vdo->Flags &= ~DO_DEVICE_INITIALIZING;
     InterlockedIncrement(&g_f2fs.mounted_volumes);
-    F2LOG("mounted %p: %llu blocks, features %#x, cp_ver %llu, label \"%.*ws\"", vdo,
-          (unsigned long long)vcb->vol.block_count, vcb->vol.features, (unsigned long long)vcb->vol.cp_ver,
-          (int)(vpb->VolumeLabelLength / sizeof(WCHAR)), vpb->VolumeLabel);
+    F2LOG("mounted %p: %llu blocks, features %#x, cp_ver %llu, cp flags %#x, write policy %lu, label \"%.*ws\"",
+          vdo, (unsigned long long)vcb->vol.block_count, vcb->vol.features, (unsigned long long)vcb->vol.cp_ver,
+          vcb->vol.ckpt_flags, vcb->write_policy, (int)(vpb->VolumeLabelLength / sizeof(WCHAR)), vpb->VolumeLabel);
     return STATUS_SUCCESS;
 }
 
 /* Give the real device a fresh VPB so that the next access mounts again; mark the VCB dismounted */
 /*
- * Drop the cache and image sections of every open stream. The cache manager and memory manager keep
- * file objects referenced as long as a section exists; purging lets them close so a dismounted VCB can
- * be deleted. open_files is held up meanwhile: the closes this triggers must not tear the VCB down
- * under us.
+ * Write back (writable volumes) and optionally drop the cache and image sections of every open stream.
+ * The cache manager and memory manager keep file objects referenced as long as a section exists;
+ * purging lets them close so a dismounted VCB can be deleted. open_files is held up meanwhile: the
+ * closes this triggers must not tear the VCB down under us.
  */
-static void purge_cached_streams(F2FS_VCB *vcb)
+void f2fs_vcb_flush(F2FS_VCB *vcb, BOOLEAN purge)
 {
     F2FS_FCB **list;
     ULONG n = 0, cap = 0;
@@ -168,15 +221,40 @@ static void purge_cached_streams(F2FS_VCB *vcb)
     }
     ExReleaseFastMutex(&vcb->fcb_lock);
     for (ULONG i = 0; i < n; i++) {
-        if (list[i]->section.ImageSectionObject)
-            MmFlushImageSection(&list[i]->section, MmFlushForWrite);
-        if (list[i]->section.DataSectionObject)
-            CcPurgeCacheSection(&list[i]->section, NULL, 0, FALSE);
+        if (vcb->write_policy != F2FS_WRITE_NONE && list[i]->section.DataSectionObject) {
+            IO_STATUS_BLOCK iosb;
+            CcFlushCache(&list[i]->section, NULL, 0, &iosb);
+            if (!NT_SUCCESS(iosb.Status))
+                F2LOG("ino %u: flush failed %#x", list[i]->ii.ino, iosb.Status);
+        }
+        if (purge) {
+            if (list[i]->section.ImageSectionObject)
+                MmFlushImageSection(&list[i]->section, MmFlushForWrite);
+            if (list[i]->section.DataSectionObject)
+                CcPurgeCacheSection(&list[i]->section, NULL, 0, FALSE);
+        }
         f2fs_fcb_release(vcb, list[i]);
     }
     if (list)
         f2fs_free(list);
     InterlockedDecrement(&vcb->open_files);
+}
+
+/* IRP_MJ_SHUTDOWN: write back every writable volume */
+void f2fs_shutdown_flush(void)
+{
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(&g_f2fs.vcbs_lock, TRUE);
+    for (PLIST_ENTRY e = g_f2fs.vcbs.Flink; e != &g_f2fs.vcbs; e = e->Flink) {
+        F2FS_VCB *vcb = CONTAINING_RECORD(e, F2FS_VCB, global_link);
+        if (vcb->write_policy == F2FS_WRITE_NONE || (vcb->flags & VCB_DISMOUNTED))
+            continue;
+        f2fs_vcb_flush(vcb, FALSE);
+        f2fs_device_flush(vcb->target);
+        F2LOG("volume %p flushed for shutdown", vcb->volume_device);
+    }
+    ExReleaseResourceLite(&g_f2fs.vcbs_lock);
+    KeLeaveCriticalRegion();
 }
 
 static void dismount(F2FS_VCB *vcb)
@@ -188,7 +266,9 @@ static void dismount(F2FS_VCB *vcb)
         return;
     vcb->flags |= VCB_DISMOUNTED;
     FsRtlNotifyCleanupAll(vcb->notify_sync, &vcb->notify_list);
-    purge_cached_streams(vcb);
+    f2fs_vcb_flush(vcb, TRUE);
+    if (vcb->write_policy != F2FS_WRITE_NONE)
+        f2fs_device_flush(vcb->target);
 
     spare = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VPB), 'bpVF');
     IoAcquireVpbSpinLock(&irql);
@@ -221,6 +301,11 @@ void f2fs_vcb_try_teardown(F2FS_VCB *vcb)
         return;
     if (InterlockedOr((volatile LONG *)&vcb->flags, (LONG)VCB_TORN_DOWN_BIT) & (LONG)VCB_TORN_DOWN_BIT)
         return;
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&g_f2fs.vcbs_lock, TRUE);
+    RemoveEntryList(&vcb->global_link);
+    ExReleaseResourceLite(&g_f2fs.vcbs_lock);
+    KeLeaveCriticalRegion();
     root = vcb->root;
     vcb->root = NULL;
     if (root)
@@ -237,6 +322,47 @@ void f2fs_vcb_try_teardown(F2FS_VCB *vcb)
     IoDeleteDevice(vcb->volume_device);
     if (vpb)
         ExFreePool(vpb);
+}
+
+/* FSCTL_QUERY_FILE_REGIONS: all of a file is valid data (no valid data length below the file size) */
+static NTSTATUS query_file_regions(F2FS_FCB *fcb, PIRP irp, PIO_STACK_LOCATION sp)
+{
+    void *buf = irp->AssociatedIrp.SystemBuffer;
+    ULONG in_len = sp->Parameters.FileSystemControl.InputBufferLength;
+    ULONG out_len = sp->Parameters.FileSystemControl.OutputBufferLength;
+    const ULONG valid = FILE_REGION_USAGE_VALID_CACHED_DATA | FILE_REGION_USAGE_VALID_NONCACHED_DATA;
+    LONGLONG size, start = 0, end;
+    ULONG usage = valid;
+    FILE_REGION_OUTPUT *out = (FILE_REGION_OUTPUT *)buf;
+
+    if (!fcb || f2fs_is_volume_fcb(fcb) || f2fs_is_dir(&fcb->ii))
+        return f2fs_complete(irp, STATUS_INVALID_PARAMETER, 0);
+    size = fcb->header.FileSize.QuadPart;
+    end = size;
+    if (in_len) {
+        FILE_REGION_INPUT *in = (FILE_REGION_INPUT *)buf;
+        if (in_len < sizeof(*in) || in->FileOffset < 0 || in->Length < 0)
+            return f2fs_complete(irp, STATUS_INVALID_PARAMETER, 0);
+        start = min(in->FileOffset, size);
+        end = in->Length > size - start ? size : start + in->Length;
+        usage = in->DesiredUsage & valid;
+        if (!usage || (in->DesiredUsage & ~valid & ~FILE_REGION_USAGE_QUERY_ALIGNMENT))
+            return f2fs_complete(irp, STATUS_INVALID_PARAMETER, 0);
+    }
+    if (out_len < FIELD_OFFSET(FILE_REGION_OUTPUT, Region))
+        return f2fs_complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+    RtlZeroMemory(out, FIELD_OFFSET(FILE_REGION_OUTPUT, Region));
+    out->TotalRegionEntryCount = end > start ? 1 : 0;
+    if (!out->TotalRegionEntryCount)
+        return f2fs_complete(irp, STATUS_SUCCESS, FIELD_OFFSET(FILE_REGION_OUTPUT, Region));
+    if (out_len < sizeof(*out))
+        return f2fs_complete(irp, STATUS_BUFFER_OVERFLOW, FIELD_OFFSET(FILE_REGION_OUTPUT, Region));
+    out->RegionEntryCount = 1;
+    out->Region[0].FileOffset = start;
+    out->Region[0].Length = end - start;
+    out->Region[0].Usage = usage;
+    out->Region[0].Reserved = 0;
+    return f2fs_complete(irp, STATUS_SUCCESS, sizeof(*out));
 }
 
 static NTSTATUS user_fs_request(F2FS_VCB *vcb, PIRP irp, PIO_STACK_LOCATION sp)
@@ -284,7 +410,18 @@ static NTSTATUS user_fs_request(F2FS_VCB *vcb, PIRP irp, PIO_STACK_LOCATION sp)
                                         sp->Parameters.FileSystemControl.OutputBufferLength, &written);
         return f2fs_complete(irp, status, written);
     }
+    case FSCTL_MARK_HANDLE:
+        /* vhdmp marks its handle (e.g. MARK_HANDLE_PROTECT_CLUSTERS): blocks never move here anyway */
+        return f2fs_complete(irp, STATUS_SUCCESS, 0);
+    case FSCTL_QUERY_FILE_REGIONS:
+        return query_file_regions(fcb, irp, sp);
+    case FSCTL_IS_FILE_ON_CSV_VOLUME:          /* not a cluster volume */
+    case FSCTL_FILE_LEVEL_TRIM:                /* trimming would free blocks: never */
+    case FSCTL_OFFLOAD_WRITE:                  /* no ODX; vhdmp falls back to plain writes */
+    case FSCTL_VIRTUAL_STORAGE_QUERY_PROPERTY:
+        return f2fs_complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     default:
+        F2LOG("unsupported FSCTL %#lx", sp->Parameters.FileSystemControl.FsControlCode);
         return f2fs_complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
 }

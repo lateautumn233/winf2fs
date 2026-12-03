@@ -3,6 +3,7 @@
 
   vmdisk.py push IMG      copy IMG to the phone as the test disk (owner fixed so the app's daemon can open it)
   vmdisk.py push --live IMG   rewrite the attached disk in place (take it offline in the guest first)
+  vmdisk.py pull IMG      copy the test disk from the phone to IMG (take it offline in the guest first)
   vmdisk.py attach        add "--block <test disk>,lock=false" to the Windows VM's extra_options
   vmdisk.py detach        remove it again
   vmdisk.py start|stop|status
@@ -95,6 +96,13 @@ def push(image, live=False):
     print(su(f'ls -l {DISK}').strip())
 
 
+def pull(image):
+    tmp = '/data/local/tmp/winf2fs-pull.img'
+    su(f'cp {DISK} {tmp} && chmod 644 {tmp}')
+    ios.adb('pull', tmp, image, timeout=900)
+    su(f'rm -f {tmp}')
+
+
 def control(cmd):
     ipc = ios.Ipc()
     row = vm_row(ipc)
@@ -110,6 +118,7 @@ def main():
     sub = p.add_subparsers(dest='cmd', required=True)
     pp = sub.add_parser('push')
     pp.add_argument('image')
+    sub.add_parser('pull').add_argument('image')
     pp.add_argument('--live', action='store_true',
                     help='overwrite the attached image in place (disk offline in the guest, same size)')
     for name in ('attach', 'detach', 'start', 'stop', 'status'):
@@ -117,6 +126,8 @@ def main():
     args = p.parse_args()
     if args.cmd == 'push':
         push(args.image, args.live)
+    elif args.cmd == 'pull':
+        pull(args.image)
     elif args.cmd in ('attach', 'detach'):
         set_disk(args.cmd == 'attach')
     else:

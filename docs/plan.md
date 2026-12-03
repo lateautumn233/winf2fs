@@ -85,6 +85,7 @@ VHDX（背景见 `design.md` §1），但本计划只覆盖"不加密 f2fs"这�
 - 支持 VHDX 挂载需要的 FSCTL/信息类（以实测 vhdmp 请求为准）。
 - 测试：Windows 里 attach 位于 f2fs 的 VHDX、读写、卸载；回宿主 Linux 挂载后数据一致、
   `fsck.f2fs` 无错误。
+- 实现上加了开关：服务键 `InPlaceWrite`（默认 0 只读），且只对干净卸载的卷生效（见 design.md §7）。
 
 ### 之后（不在本计划内）
 - 手机 userdata 的分区类型 GUID 不是 Basic Data，Windows 不会为它建卷：需要自建卷设备或

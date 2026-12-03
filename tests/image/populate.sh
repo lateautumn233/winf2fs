@@ -74,6 +74,18 @@ if [[ -n "${EXEC_DIR:-}" ]]; then
     cp "$EXEC_DIR"/hello.exe "$EXEC_DIR"/helper.dll exec/
 fi
 
+# --- in-place write target: a fixed VHDX, pinned, every block written (no NEW_ADDR left) ---
+mkdir -p vhd
+qemu-img create -q -f vhdx -o subformat=fixed /tmp/winf2fs-disk.vhdx 32M
+# qemu leaves 4 MiB of unused zeros at the end; vhdmp trims a VHDX to its last region on attach, and the
+# driver never changes a file size, so store it at the size Windows expects (qemu-img check stays clean)
+truncate -s 36M /tmp/winf2fs-disk.vhdx
+: > vhd/disk.vhdx
+f2fs_io pinfile set vhd/disk.vhdx >/dev/null
+fallocate -l "$(stat -c %s /tmp/winf2fs-disk.vhdx)" vhd/disk.vhdx   # pinned files only take in-place writes
+dd if=/tmp/winf2fs-disk.vhdx of=vhd/disk.vhdx bs=1M conv=notrunc status=none
+rm -f /tmp/winf2fs-disk.vhdx
+
 # --- full partition only: a compressed file (the first driver version must refuse it) ---
 if [[ "$NAME" == full ]]; then
     mkdir -p compressed
