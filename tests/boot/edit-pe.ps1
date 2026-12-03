@@ -10,11 +10,13 @@
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 fs -Driver C:\f2fs.sys
 #     install the f2fs file system driver (and C:\f2fsctl.exe when there) into PE, read-only (no InPlaceWrite):
 #     the partition holding the VHDX shows up as a drive; PE must not write to it while booted from it
+#   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 bench -Driver C:\bench
+#     copy a folder (diskspd.exe + bench.cmd) to X:\bench of PE
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 driver -Inf oem3.inf[,...]
 #     add drivers installed in this VM (published names, see pnputil /enum-drivers) to PE, e.g. vioinput
 #     for the touch screen, keyboard and mouse
 # The VHDX is attached through the f2fs driver's in-place writes (InPlaceWrite=1 while this runs).
-param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show', 'vd', 'novd', 'driver', 'fs')][string]$Action,
+param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show', 'vd', 'novd', 'driver', 'fs', 'bench')][string]$Action,
       [string]$Driver = 'C:\f2fsvd.sys', [string]$VhdxPath = '', [string[]]$Inf = @())
 $ErrorActionPreference = 'Stop'
 $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\f2fs'
@@ -56,6 +58,12 @@ try {
             Remove-Item -Recurse -Force $dir
         }
     }
+    if ($Action -eq 'bench') {
+        $dst = "$($sys.DriveLetter):\bench"
+        New-Item -ItemType Directory -Force $dst | Out-Null
+        Copy-Item -Force "$Driver\*" $dst
+        Get-ChildItem $dst | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+    }
     if ($Action -eq 'fs') {
         $root = "$($sys.DriveLetter):\Windows\System32"
         Copy-Item -Force $Driver "$root\drivers\f2fs.sys"
@@ -78,7 +86,7 @@ try {
             reg unload HKLM\PE_SYSTEM | Out-Null
         }
     }
-    if ($Action -notin 'show', 'driver', 'fs') {
+    if ($Action -notin 'show', 'driver', 'fs', 'bench') {
         $sysfile = "$($sys.DriveLetter):\Windows\System32\drivers\f2fsvd.sys"
         if ($Action -eq 'vd') { Copy-Item -Force $Driver $sysfile }
         if ($Action -eq 'novd') { Remove-Item -Force -ErrorAction SilentlyContinue $sysfile }
