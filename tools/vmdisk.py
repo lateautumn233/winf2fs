@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Attach the f2fs test disk to the DroidVM Windows VM.
+
+  vmdisk.py push IMG      copy IMG to the phone as the test disk (owner fixed so the app's daemon can open it)
+  vmdisk.py attach        add "--block <test disk>,lock=false" to the Windows VM's extra_options
+  vmdisk.py detach        remove it again
+  vmdisk.py start|stop|status
+
+Only the test disk's two extra_options entries are touched; every other setting made in the app (CPU pinning, disks,
+network...) is kept: the VM's current vms.json entry is read back and replaced through the daemon's configuration
+transaction. The daemon IPC is the iOS tool's (imported, never modified).
+"""
+import argparse
+import importlib.util
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+IOS_TOOL = Path.home() / 'crosvm/ios/tools/droidvm-app.py'
+VM_ID = '33a5c535-5578-4bee-90e4-7a7f8139aca8'          # "Windows 11 ARM64 (DroidVM)"
+FOLDER = '/data/media/0/DroidVM/winf2fs'
+DISK = FOLDER + '/f2fs-test.img'
+REFERENCE = '/data/media/0/DroidVM/Windows 11 ARM64 (DroidVM)_2/win11-droidvm-final.qcow2'   # owner template
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location('ios_droidvm_app', IOS_TOOL)
+ios = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ios)
+ios.SERIAL = os.environ.get('WINF2FS_PHONE', '192.168.1.203:33445')   # rig.env's PHONE may name another phone
+
+
+def su(command, **kw):
+    return ios.adb('shell', 'su -c ' + shlex.quote(command), **kw)
+
+
+ios.sh = su      # adbd is not root on this phone: the daemon's port/token files need su
+
+
+def vm_entry():
+    vms = json.loads(su(f'cat {ios.APP}/files/vms.json'))['vms']
+    return next(v for v in vms if v['id'] == VM_ID)
+
+
+def vm_row(ipc):
+    return next((r for r in ipc.call('vm_list').get('data', []) if r['id'] == VM_ID), None)
+
+
+def replace(ipc, vm):
+    status = ipc.call('vm_config_status')
+    reply = ipc.call('vm_config_apply', revision=status['revision'], operations=[{'op': 'replace', 'config': vm}])
+    print('replace', reply.get('success'), reply.get('message', ''), reply.get('error', ''))
+    if not reply.get('success'):
+        raise SystemExit(1)
+
+
+def strip_disk(options):
+    out, i = [], 0
+    while i < len(options):
+        if options[i] == '--block' and i + 1 < len(options) and options[i + 1].split(',')[0] == DISK:
+            i += 2
+            continue
+        out.append(options[i])
+        i += 1
+    return out
+
+
+def set_disk(attach):
+    ipc = ios.Ipc()
+    row = vm_row(ipc)
+    if row and row.get('state') != 'STOPPED':
+        raise SystemExit(f'stop the VM first ({row.get("state")})')
+    vm = vm_entry()
+    options = strip_disk(vm.get('extra_options', []))
+    if attach:
+        options += ['--block', DISK + ',lock=false']
+    vm['extra_options'] = options
+    replace(ipc, vm)
+    print('extra_options:', options)
+
+
+def push(image):
+    tmp = '/data/local/tmp/winf2fs-disk.img'
+    ios.adb('push', image, tmp, timeout=900)
+    su(f'mkdir -p {FOLDER} && mv -f {tmp} {DISK} && '
+       f'chown $(stat -c %u:%g "{REFERENCE}") {FOLDER} {DISK} && chmod 770 {FOLDER} && chmod 660 {DISK} && ls -l {DISK}')
+    print(su(f'ls -l {DISK}').strip())
+
+
+def control(cmd):
+    ipc = ios.Ipc()
+    row = vm_row(ipc)
+    if cmd == 'status':
+        print(row.get('state') if row else 'missing', VM_ID)
+        print('extra_options:', vm_entry().get('extra_options'))
+    else:
+        print(cmd, ipc.call('vm_' + cmd, vm_id=VM_ID).get('success'))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('push').add_argument('image')
+    for name in ('attach', 'detach', 'start', 'stop', 'status'):
+        sub.add_parser(name)
+    args = p.parse_args()
+    if args.cmd == 'push':
+        push(args.image)
+    elif args.cmd in ('attach', 'detach'):
+        set_disk(args.cmd == 'attach')
+    else:
+        control(args.cmd)
+
+
+if __name__ == '__main__':
+    main()

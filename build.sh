@@ -1,0 +1,77 @@
+#!/bin/bash
+# winf2fs build entry point.
+#   ./build.sh            kernel driver f2fs.sys + guest tool f2fsctl.exe (Windows ARM64)
+#   ./build.sh host       host test of the core library (Linux, ASan/UBSan)
+#   ./build.sh sign       build, then sign f2fs.sys with the win3d test certificate
+# Outputs in build/: build/arm64/{f2fs.sys,f2fs.pdb,f2fsctl.exe}, build/host/f2fs_host_test.
+# Reuses the WDK/SDK NuGet cache of win3d (unpacked by ~/crosvm/win3d/scripts/build/kmd.sh on its first run).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SDK="${SDK:-$HOME/crosvm/win3d/.cache/kmd/sdk-10.0.28000.2526-arm64}"
+SDKVER=10.0.28000.0
+VINC=/winsys/sdk/Include/$SDKVER          # virtual path of vfs-overlay.json (case-insensitive)
+LLVM_MINGW="${LLVM_MINGW:-/opt/llvm-mingw/bin}"
+CERT_DIR="${CERT_DIR:-$HOME/crosvm/win3d/signing}"
+OUT="$ROOT/build"
+
+build_sys() {
+    local out="$OUT/arm64" obj="$OUT/arm64/obj"
+    mkdir -p "$obj"
+    [[ -f "$SDK/vfs-overlay.json" ]] || { echo "WDK cache missing: run ~/crosvm/win3d/scripts/build/kmd.sh first" >&2; exit 1; }
+    local cflags=(
+        --target=aarch64-pc-windows-msvc /nologo /c /kernel /GS- /guard:cf /Gy /Gw /O2 /Z7 /W4 /Zl /Zc:wchar_t
+        -Wno-unused-parameter -Wno-microsoft-anon-tag -Wno-pragma-pack -Wno-ignored-pragma-intrinsic
+        -Wno-unknown-pragmas -Wno-nonportable-include-path -Wno-microsoft-enum-forward-reference
+        /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
+        /DPOOL_NX_OPTIN=1 /DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1 /DWINF2FS_KERNEL=1
+        -Xclang -ivfsoverlay -Xclang "$SDK/vfs-overlay.json"
+        /imsvc "$VINC/km" /imsvc "$VINC/km/crt" /imsvc "$VINC/shared"
+        /I "$ROOT/core" /I "$ROOT/driver/sys"
+    )
+    local objs=()
+    for src in "$ROOT"/core/*.c "$ROOT"/driver/sys/*.c; do
+        local o="$obj/$(basename "${src%.c}").obj"
+        clang-cl "${cflags[@]}" "$src" /Fo"$o"
+        objs+=("$o")
+    done
+    local libdir="$SDK/Lib/$SDKVER/km/arm64"
+    lld-link-21 /nologo /machine:arm64 /driver /kernel /subsystem:native,10.0 /entry:DriverEntry \
+        /nodefaultlib /dynamicbase /nxcompat /tsaware:no /guard:cf /opt:ref,icf /merge:.edata=.rdata /debug /release \
+        /section:.text,PRE /section:.rdata,PR /section:.data,PRW /section:.pdata,PR \
+        /pdb:"$out/f2fs.pdb" /out:"$out/f2fs.sys" "${objs[@]}" \
+        "$libdir/ntoskrnl.lib" "$libdir/hal.lib" "$libdir/libcntpr.lib"
+    echo "driver: $out/f2fs.sys"
+}
+
+build_ctl() {
+    local out="$OUT/arm64"
+    mkdir -p "$out"
+    "$LLVM_MINGW/aarch64-w64-mingw32-clang" -O2 -Wall -municode -I "$ROOT/driver/sys" \
+        -o "$out/f2fsctl.exe" "$ROOT/driver/ctl/f2fsctl.c"
+    echo "tool: $out/f2fsctl.exe"
+}
+
+build_host() {
+    local out="$OUT/host"
+    mkdir -p "$out"
+    cc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$ROOT/core" -o "$out/f2fs_host_test" "$ROOT"/core/*.c "$ROOT"/tests/host/*.c
+    echo "host test: $out/f2fs_host_test"
+}
+
+sign_sys() {
+    command -v osslsigncode >/dev/null || { echo "osslsigncode missing: sudo apt install osslsigncode" >&2; exit 1; }
+    local sys="$OUT/arm64/f2fs.sys"
+    osslsigncode sign -pkcs12 "$CERT_DIR/host-debug.pfx" -pass "" -h sha256 -n "winf2fs" \
+        -in "$sys" -out "$sys.signed" >/dev/null
+    mv -f "$sys.signed" "$sys"
+    osslsigncode verify -in "$sys" -CAfile "$CERT_DIR/host-debug.cert.pem" >/dev/null && echo "signed: $sys"
+}
+
+case "${1:-all}" in
+    all) build_sys; build_ctl ;;
+    host) build_host ;;
+    sign) build_sys; build_ctl; sign_sys ;;
+    *) echo "usage: $0 [all|host|sign]" >&2; exit 1 ;;
+esac

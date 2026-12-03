@@ -1,0 +1,85 @@
+# winf2fs 技术文档
+
+## 1. 背景
+
+手机 warsaw 的 `/data` 是 f2fs，套在 dm-default-key 之下：
+
+```
+dmctl table userdata: default-key, aes-xts-plain64 ... sector_size:4096 iv_large_sectors wrappedkey_v0
+fstab: metadata_encryption=aes-256-xts:wrappedkey_v0
+       fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized+wrappedkey_v0
+mount: inlinecrypt, compress_mode=user, compress_cache, atgc, age_extent_cache, checkpoint=fs
+/sys/fs/f2fs/dm-61/features: encryption, extra_attr, projquota, quota_ino, verity, casefold, pin_file
+```
+
+f2fs 的元数据也被 HWKM 包装密钥加密。本项目先完成"不加密 f2fs"的 Windows 驱动，加密层另做。
+测试镜像的 phone 分区按上面这组特性生成（没有 compression、inode_checksum、flexible_inline_xattr）。
+
+## 2. 目录结构
+
+```
+winf2fs/
+  build.sh            统一构建入口（all | host | sign）
+  core/               可移植 f2fs 只读核心（无 libc，宿主与内核共用）
+  driver/sys/         Windows 文件系统驱动 f2fs.sys
+  driver/ctl/         客户机工具 f2fsctl.exe（读日志、准备卸载）
+  tests/image/        测试镜像生成（mkimage.sh / populate.sh / manifest.py）
+  tests/host/         宿主侧核心库测试（walk.c + run.py）
+  tests/guest/        客户机内校验脚本
+  tools/              vmdisk.py（VM 挂盘）、deploy.sh（部署到客户机）
+  docs/               plan.md 计划 / progress.md 进度 / design.md 本文
+  build/              产物（不入库）
+```
+
+源码注释一律英文；文档中文。
+
+## 3. 盘上格式要点（以 6.6 内核为准）
+
+- superblock 在字节偏移 1024，两份（块 0 与块 1）；magic 0xF2F52010；只支持 4 KiB 块、512 块/段。
+  sb_checksum 特性时 crc 覆盖 `[0, checksum_offset)`。
+- f2fs 的 crc32：crc32_le 多项式，初值 F2FS_SUPER_MAGIC，无最终取反。
+- checkpoint 两个 pack（cp_blkaddr 与其后一段），取头尾两块 CRC 有效、版本相同且版本较大者。
+  checksum_offset 可小于 4092（large NAT bitmap），此时 CRC 跳过校验和字段继续算到块尾。
+- cp 块后紧跟 cp_payload 个块，要拼成连续缓冲区；NAT 版本位图位置按内核 `__bitmap_ptr`：
+  large NAT bitmap 标志时在 `sit_nat_version_bitmap + 4`，有 payload 时在 `sit_nat_version_bitmap`，
+  否则在 `sit_nat_version_bitmap + sit_ver_bitmap_bytesize`。位图按 MSB 优先取位。
+- NAT 块地址 = `nat_blkaddr + (blk_off << 1) - (blk_off & (blocks_per_seg - 1))`，位图置位时加一段。
+  热数据 curseg summary 里的 NAT journal 优先（compact summary 在 cp_pack_start_sum 块开头；否则按
+  CP_UMOUNT_FLAG 取 `pack + total - (6 或 3 + 1)` 块的 SUM_ENTRY_SIZE 偏移处）；journal 里 block_addr=0 表示已释放。
+- inode：`extra_isize = i_extra_isize/4`（F2FS_EXTRA_ATTR 时）；inline xattr 槽数：有 flexible_inline_xattr
+  特性用 `i_inline_xattr_size`，否则 inline xattr 或 inline dentry 的 inode 固定 50，其他为 0。
+  `addrs_per_inode = 923 - extra_isize - inline_xattr`；数据地址从 `i_addr[extra_isize]` 起；
+  inline 区从 `i_addr[extra_isize + 1]` 起，长 `4 * (addrs_per_inode - 1)`。
+- 块映射按 `get_node_path`：inode 内 → 2 个直接节点（各 1018）→ 2 个间接 → 1 个双重间接；
+  NULL_ADDR 和 NEW_ADDR（fallocate 未写）都读为 0，COMPRESS_ADDR 不支持。节点 footer 的 nid/ino 要校验。
+- 目录：inline dentry（布局随 max_inline 计算）或 4 KiB dentry 块（214 槽）；多级哈希目录的未分配桶是洞。
+  枚举按 i_size 扫描全部块，不依赖哈希，所以 casefold 目录也能正确列出。
+
+## 4. 核心库接口
+
+见 `core/f2fs_core.h`。要点：
+- 读回调只接受 4 KiB 对齐的偏移/长度；内存分配由调用方注入（内核里用分页/非分页池）。
+- 挂载后 `f2fs_volume` 只读、可并发；每次调用自己分配临时块。
+- `f2fs_bmap` 返回连续长度 run，整棵子树为洞时直接报告到子树末尾（6 GiB 稀疏文件从分钟级降到秒级）。
+- readdir 游标 `pos = 块号 << 8 | 槽位`，回调给出 pos_next 供续读。
+
+## 5. Windows 构建与加载的坑
+
+- **lld-link 默认 TERMINAL_SERVER_AWARE**：内核加载器拒绝带这个标志的驱动，`sc start` 报 487，
+  DriverEntry 不会执行。链接加 `/tsaware:no`。
+- 段属性要显式不分页：`/section:.text,PRE /section:.rdata,PR /section:.data,PRW /section:.pdata,PR`。
+- libcntpr 带进来的 load config 声明了 CF_INSTRUMENTED 却没有函数表；编译和链接都加 `/guard:cf`，
+  生成真实的 CFG 表。
+- 文件系统驱动作为 `type= filesys start= demand` 服务安装即可（testsigning 下不需要 INF/CAT），
+  ImagePath 存为 `\??\C:\winf2fs\f2fs-<sha>.sys`。
+- 已加载的驱动映像文件被锁，不能覆盖，所以每次构建换文件名。
+- 卸载：IoRegisterFileSystem 会持有设备引用，必须在卸载前注销（IOCTL_F2FS_PREPARE_UNLOAD）。
+  但即使注销后，`sc stop` 仍停在 STOP_PENDING，原因待查（见 progress.md）。
+
+## 6. 测试环境
+
+- 宿主：`tests/image/mkimage.sh` 用 loop 设备 + 内核 f2fs 生成镜像和清单，`fsck.f2fs` 校验。
+- 客户机：`tools/vmdisk.py push/attach` 把镜像放到手机 `/data/media/0/DroidVM/winf2fs/f2fs-test.img`，
+  经 daemon 配置事务给 Windows VM（id 33a5c535…）的 extra_options 追加 `--block <img>,lock=false`，
+  其余设置不变。手机 adb 序列号由 `WINF2FS_PHONE` 指定，默认 192.168.1.203:33445。
+- 客户机日志：驱动写入 256 KiB 环形缓冲，`f2fsctl log` 读取，同时输出到 DbgPrintEx。
