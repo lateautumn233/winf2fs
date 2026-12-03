@@ -23,7 +23,7 @@
 #define IO_REPARSE_TAG_LX_SYMLINK 0xA000001DL
 #endif
 
-static int failures, checked;
+static int failures, checked, mapped_checks;
 static WCHAR drive[8];
 
 #define FAIL(...) do { failures++; printf("FAIL "); printf(__VA_ARGS__); printf("\n"); } while (0)
@@ -107,6 +107,59 @@ static int sha256_handle(HANDLE h, char hex[65], unsigned long long *bytes, DWOR
     return ok;
 }
 
+/* SHA-256 of a whole file through a read-only mapping (section + paging reads); 0 if mapping fails */
+static int sha256_mapped(const WCHAR *path, unsigned long long size, char hex[65])
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL), m;
+    BCRYPT_ALG_HANDLE alg;
+    BCRYPT_HASH_HANDLE hash;
+    unsigned char digest[32];
+    const unsigned char *view;
+
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+    m = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    CloseHandle(h);
+    if (!m)
+        return 0;
+    view = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(m);
+    if (!view)
+        return 0;
+    BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0);
+    BCryptHashData(hash, (PUCHAR)view, (ULONG)size, 0);
+    BCryptFinishHash(hash, digest, 32, 0);
+    BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    UnmapViewOfFile(view);
+    for (int i = 0; i < 32; i++)
+        sprintf(hex + 2 * i, "%02x", digest[i]);
+    return 1;
+}
+
+/* Map len bytes at off (a multiple of 64 KiB) and compare the start with want */
+static int mapped_bytes_equal(const WCHAR *path, unsigned long long off, const char *want)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL), m;
+    const char *view;
+    int ok;
+
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+    m = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    CloseHandle(h);
+    if (!m)
+        return 0;
+    view = MapViewOfFile(m, FILE_MAP_READ, (DWORD)(off >> 32), (DWORD)off, strlen(want));
+    CloseHandle(m);
+    if (!view)
+        return 0;
+    ok = !memcmp(view, want, strlen(want));
+    UnmapViewOfFile(view);
+    return ok;
+}
+
 static unsigned long long nt_to_unix_100ns(FILETIME ft)
 {
     unsigned long long t = (unsigned long long)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
@@ -143,6 +196,13 @@ static void check_file(const WCHAR *path, const char *name, unsigned long long s
         FAIL("%s: content %s (%llu bytes) != %s", name, hex, got, sha);
     }
     CloseHandle(h);
+    if (!refused && size && size <= 64ull << 20) {
+        mapped_checks++;
+        if (!sha256_mapped(path, size, hex))
+            FAIL("%s: mapping error %lu", name, GetLastError());
+        else if (strcmp(hex, sha))
+            FAIL("%s: mapped content %s != %s", name, hex, sha);
+    }
 }
 
 static void check_dir(const WCHAR *path, const char *name, long children)
@@ -257,6 +317,13 @@ static void extra_checks(void)
     } else if (GetLastError() != ERROR_WRITE_PROTECT) {
         FAIL("write open: error %lu, expected ERROR_WRITE_PROTECT", GetLastError());
     }
+    /* mapped views far into sparse files (data placed by populate.sh) */
+    swprintf(path, 300, L"%ls\\files\\sparse-6g.bin", drive);
+    if (!mapped_bytes_equal(path, 6ull << 30, "tail-after-6g"))
+        FAIL("mapped view at 6 GiB of sparse-6g.bin: error %lu", GetLastError());
+    swprintf(path, 300, L"%ls\\files\\sparse-100m.bin", drive);
+    if (!mapped_bytes_equal(path, 50ull << 20, "middle"))
+        FAIL("mapped view at 50 MiB of sparse-100m.bin: error %lu", GetLastError());
     /* unknown stream */
     swprintf(path, 300, L"%ls\\files\\hello.txt:nostream", drive);
     h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -264,7 +331,7 @@ static void extra_checks(void)
         FAIL("alternate stream open succeeded");
         CloseHandle(h);
     }
-    checked += 5;
+    checked += 7;
 }
 
 int main(int argc, char **argv)
@@ -326,6 +393,7 @@ int main(int argc, char **argv)
         fflush(stdout);
     }
     extra_checks();
-    printf("%s %ls: %d checks, %d failures\n", failures ? "FAILED" : "OK", drive, checked, failures);
+    printf("%s %ls: %d checks (%d also mapped), %d failures\n", failures ? "FAILED" : "OK", drive, checked,
+           mapped_checks, failures);
     return failures ? 1 : 0;
 }

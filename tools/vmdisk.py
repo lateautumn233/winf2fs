@@ -2,6 +2,7 @@
 """Attach the f2fs test disk to the DroidVM Windows VM.
 
   vmdisk.py push IMG      copy IMG to the phone as the test disk (owner fixed so the app's daemon can open it)
+  vmdisk.py push --live IMG   rewrite the attached disk in place (take it offline in the guest first)
   vmdisk.py attach        add "--block <test disk>,lock=false" to the Windows VM's extra_options
   vmdisk.py detach        remove it again
   vmdisk.py start|stop|status
@@ -80,9 +81,15 @@ def set_disk(attach):
     print('extra_options:', options)
 
 
-def push(image):
+def push(image, live=False):
     tmp = '/data/local/tmp/winf2fs-disk.img'
     ios.adb('push', image, tmp, timeout=900)
+    if live:
+        # crosvm keeps the attached file open: rewrite it in place (same inode, same size) instead of
+        # replacing it. Take the disk offline in the guest first.
+        su(f'dd if={tmp} of={DISK} bs=4M conv=notrunc,fsync 2>&1 | tail -1 && rm -f {tmp}')
+        print(su(f'ls -l {DISK}').strip())
+        return
     su(f'mkdir -p {FOLDER} && mv -f {tmp} {DISK} && '
        f'chown $(stat -c %u:%g "{REFERENCE}") {FOLDER} {DISK} && chmod 770 {FOLDER} && chmod 660 {DISK} && ls -l {DISK}')
     print(su(f'ls -l {DISK}').strip())
@@ -101,12 +108,15 @@ def control(cmd):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('push').add_argument('image')
+    pp = sub.add_parser('push')
+    pp.add_argument('image')
+    pp.add_argument('--live', action='store_true',
+                    help='overwrite the attached image in place (disk offline in the guest, same size)')
     for name in ('attach', 'detach', 'start', 'stop', 'status'):
         sub.add_parser(name)
     args = p.parse_args()
     if args.cmd == 'push':
-        push(args.image)
+        push(args.image, args.live)
     elif args.cmd in ('attach', 'detach'):
         set_disk(args.cmd == 'attach')
     else:

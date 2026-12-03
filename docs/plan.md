@@ -77,7 +77,7 @@ VHDX（背景见 `design.md` §1），但本计划只覆盖"不加密 f2fs"这�
 
 ### P3 内存映射与执行
 - 节对象（SECTION_OBJECT_POINTERS）、AcquireForCreateSection/ModWrite 回调、Fast I/O 读。
-- 测试：从 f2fs 卷直接运行 exe、加载 dll、映射大文件读。
+- 测试：从 f2fs 卷直接运行 exe、加载 dll、映射大文件读；内存压力下不蓝屏（modified page writer）。
 
 ### P4 原地写（VHDX 用）
 - 只允许对已分配块覆盖写：写区间必须完全落在 `i_size` 内且每个块地址有效（非 NULL/NEW/COMPRESS），

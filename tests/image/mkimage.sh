@@ -29,6 +29,9 @@ for i in "${!NAMES[@]}"; do
     sgdisk -n "$n:0:+${PART_MB}M" -t "$n:$BASIC_DATA" -c "$n:f2fs-${NAMES[$i]}" "$IMG" >/dev/null
 done
 
+# executables for exec/ (built before any sudo step)
+bash "$HERE/../guest/exec/build.sh" "$OUT/exec"
+
 LOOP=$(sudo losetup -fP --show "$IMG")
 MNT=$(mktemp -d)
 cleanup() {
@@ -43,12 +46,12 @@ for i in "${!NAMES[@]}"; do
     dev="${LOOP}p$((i + 1))"
     sudo mkfs.f2fs -q -f -l "f2fs-$name" -O "${FEATURES[$name]}" -C utf8 "$dev"
     sudo mount -t f2fs "$dev" "$MNT"
-    sudo bash "$HERE/populate.sh" "$MNT" "$name"
+    sudo EXEC_DIR="$OUT/exec" bash "$HERE/populate.sh" "$MNT" "$name"
     sync
     sudo python3 "$HERE/manifest.py" "$MNT" > "$OUT/manifest-$name.json"
     sudo umount "$MNT"
     sudo fsck.f2fs -f "$dev" > "$OUT/fsck-$name.log" 2>&1 || { echo "fsck of $name failed, see $OUT/fsck-$name.log" >&2; exit 1; }
 done
-sudo chown "$(id -u):$(id -g)" "$OUT"/*
+sudo chown -R "$(id -u):$(id -g)" "$OUT"
 echo "image: $IMG"
 ls -l "$OUT"

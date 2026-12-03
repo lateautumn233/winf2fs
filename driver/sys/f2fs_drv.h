@@ -125,6 +125,7 @@ void *f2fs_alloc(SIZE_T size);
 void f2fs_free(void *p);
 NTSTATUS f2fs_status(int core_err);
 NTSTATUS f2fs_device_read(PDEVICE_OBJECT dev, ULONGLONG offset, void *buf, ULONG len);
+NTSTATUS f2fs_device_read_mdl(PDEVICE_OBJECT dev, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len);
 NTSTATUS f2fs_device_ioctl(PDEVICE_OBJECT dev, ULONG code, void *in, ULONG in_len, void *out, ULONG out_len);
 void *f2fs_map_user_buffer(PIRP irp, ULONG len, LOCK_OPERATION op, NTSTATUS *status);
 NTSTATUS f2fs_complete(PIRP irp, NTSTATUS status, ULONG_PTR info);

@@ -68,6 +68,12 @@ ln files/hello.txt links/hardlink-hello.txt
 mkfifo special/fifo
 mknod special/chardev c 1 3
 
+# --- executables: run hello.exe from the volume; it imports helper.dll (image sections, loader) ---
+if [[ -n "${EXEC_DIR:-}" ]]; then
+    mkdir -p exec
+    cp "$EXEC_DIR"/hello.exe "$EXEC_DIR"/helper.dll exec/
+fi
+
 # --- full partition only: a compressed file (the first driver version must refuse it) ---
 if [[ "$NAME" == full ]]; then
     mkdir -p compressed

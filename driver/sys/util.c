@@ -74,6 +74,52 @@ NTSTATUS f2fs_device_read(PDEVICE_OBJECT dev, ULONGLONG offset, void *buf, ULONG
     return status;
 }
 
+/*
+ * Read len bytes at offset into the pages of an existing MDL, starting mdl_off bytes into it.
+ * The lower device gets a partial MDL of the caller's MDL: the pages are already locked and must not
+ * be probed again. Probing paging-read pages for write access marks them dirty, and the modified page
+ * writer later bugchecks (0x1A/0x8840) on dirty pages of a read-only image section.
+ */
+NTSTATUS f2fs_device_read_mdl(PDEVICE_OBJECT dev, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len)
+{
+    KEVENT event;
+    PIRP irp;
+    PMDL part;
+    PIO_STACK_LOCATION sp;
+    NTSTATUS status;
+    char *va = (char *)MmGetMdlVirtualAddress(mdl) + mdl_off;
+
+    part = IoAllocateMdl(va, len, FALSE, FALSE, NULL);
+    if (!part)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    IoBuildPartialMdl(mdl, part, va, len);
+    irp = IoAllocateIrp(dev->StackSize, FALSE);
+    if (!irp) {
+        IoFreeMdl(part);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    irp->MdlAddress = part;
+    irp->Flags = IRP_READ_OPERATION | IRP_NOCACHE;
+    irp->Tail.Overlay.Thread = PsGetCurrentThread();
+    sp = IoGetNextIrpStackLocation(irp);
+    sp->MajorFunction = IRP_MJ_READ;
+    sp->Flags = SL_OVERRIDE_VERIFY_VOLUME;
+    sp->Parameters.Read.Length = len;
+    sp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)offset;
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    IoSetCompletionRoutine(irp, device_read_done, &event, TRUE, TRUE, TRUE);
+    if (IoCallDriver(dev, irp) == STATUS_PENDING)
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+    status = irp->IoStatus.Status;
+    if (NT_SUCCESS(status) && irp->IoStatus.Information != len)
+        status = STATUS_END_OF_FILE;
+    irp->MdlAddress = NULL;
+    IoFreeIrp(irp);
+    MmPrepareMdlForReuse(part);      /* drops a system mapping the lower driver may have made */
+    IoFreeMdl(part);
+    return status;
+}
+
 NTSTATUS f2fs_device_ioctl(PDEVICE_OBJECT dev, ULONG code, void *in, ULONG in_len, void *out, ULONG out_len)
 {
     KEVENT event;

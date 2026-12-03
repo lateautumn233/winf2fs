@@ -52,6 +52,14 @@ for tsv in "$OUT"/manifest-*.tsv; do
         continue
     fi
     echo "[$name] ${drive}:"
+    # image sections: run an exe (importing a DLL) straight from the volume; it exits with 42
+    out=$("${SSH[@]}" "& ${drive}:\\exec\\hello.exe; \"exit \$LASTEXITCODE\"" | tr -d '\r')
+    if grep -q '^exit 42$' <<<"$out"; then
+        echo "exec: $(head -1 <<<"$out")"
+    else
+        echo "FAIL exec: $out"
+        status=1
+    fi
     "${SSH[@]}" "\$env:VERIFY_VERBOSE='${VERIFY_VERBOSE:-}'; C:\\winf2fs\\test\\verify.exe ${drive}: C:\\winf2fs\\test\\manifest-$name.tsv" | tail -${VERIFY_TAIL:-40} || status=1
 done
 exit $status

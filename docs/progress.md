@@ -4,6 +4,23 @@
 
 ## 2026-12-03
 
+### P3 内存映射与执行 —— 完成
+- 测试镜像加了 `exec/hello.exe` + `exec/helper.dll`（`tests/guest/exec/`，hello 通过导入表加载 helper，
+  带重定位和已初始化数据）；`run.sh` 直接从两个 f2fs 卷运行它，退出码 42 才算过。
+- verify.exe 新增映射校验：≤64 MiB 的文件整文件只读映射后算 SHA-256（每卷 30 个），
+  稀疏文件在 6 GiB / 50 MiB 处映射视图核对内容。
+- Driver Verifier 下：两卷全量校验 + exec 通过；之后在 3.2 GB 客户机里压 1.9 GB 内存逼出
+  modified page writer，两轮都无蓝屏、无 delayed write 失败事件，exec 仍正常。
+- `tools/vmdisk.py push --live`：客户机先把盘脱机（`Set-Disk -IsOffline`），原地 dd 覆盖镜像，再联机；
+  不用重启 VM，顺带测了 PnP 移除路径（两卷正常拆除）。
+
+### P3 遇到的问题
+- **蓝屏 0x1A / 0x8840**（MiMappedPageWriter）：分页读把 Mm 的 MDL 映射成系统地址交给核心库，
+  下层读又用 IoBuildAsynchronousFsdRequest 对这些页做了 MmProbeAndLockPages(IoWriteAccess)，
+  PFN 被标脏；只读的映像节页一旦被 modified page writer 扫到就蓝屏（数据页则会变成回写失败）。
+  改为驱动自己 f2fs_bmap 拿物理区段，用 IoBuildPartialMdl 从原 MDL 切出部分 MDL 直接发给下层，
+  不再重新锁页；只有块内不对齐的头尾和 inline 数据走 4 KiB bounce。整段连续区段一个 IRP，顺带更快。
+
 ### P2 Windows 只读 FSD —— 完成
 - `driver/sys/`：挂载识别、VCB/FCB/CCB、CREATE/CLEANUP/CLOSE、目录枚举（8 个信息类、通配符、续读）、
   READ（Cc 缓存读 / MDL 读 / 非缓存 / 分页）、Fast I/O、信息查询、卷信息、字节范围锁、目录变更通知、
@@ -54,5 +71,6 @@
 - 手机/VM 状态：手机 adb 用 192.168.1.203:33445；DroidVM daemon 需要先启动 App；adbd 非 root，需 su。
 
 ### 下一步
-- P3：内存映射与执行（从 f2fs 卷运行 exe / 加载 dll / 映射大文件）。
+- P4：原地写（VHDX 用）。先确认 vhdmp 挂载 VHDX 时对文件系统要的 FSCTL / 信息类。
+- Explorer 图形界面浏览仍未看（需要看屏）。
 - 卸载 STOP_PENDING 仍未解决（见上）。

@@ -7,27 +7,84 @@
  */
 #include "f2fs_drv.h"
 
+/*
+ * Read [off, off + want) of a file into buf, which maps mdl (buf == system address of the MDL start).
+ * Whole blocks go from the device straight into the MDL's pages (one request per contiguous extent);
+ * holes are zeroed; partial blocks and inline data go through the core library into a bounce buffer.
+ */
+static NTSTATUS read_extents(F2FS_VCB *vcb, F2FS_FCB *fcb, LONGLONG off, ULONG want, PMDL mdl, UCHAR *buf)
+{
+    ULONG pos = 0;
+    UCHAR *bounce = NULL;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    while (pos < want) {
+        ULONGLONG at = (ULONGLONG)off + pos;
+        ULONG in_blk = (ULONG)(at % F2FS_BLKSIZE);
+        ULONG left = want - pos;
+
+        if (f2fs_is_inline(&fcb->ii) || in_blk || left < F2FS_BLKSIZE || !mdl) {
+            ULONG chunk = min(left, F2FS_BLKSIZE - in_blk);
+            f2fs_u32 done = 0;
+            int err;
+            if (!bounce && !(bounce = f2fs_alloc(F2FS_BLKSIZE)))
+                return STATUS_INSUFFICIENT_RESOURCES;
+            err = f2fs_read(&vcb->vol, &fcb->ii, at, bounce, chunk, &done);
+            if (err) {
+                F2LOG("ino %u read %llu+%lu failed: %d", fcb->ii.ino, at, chunk, err);
+                status = f2fs_status(err);
+                break;
+            }
+            RtlCopyMemory(buf + pos, bounce, done);
+            RtlZeroMemory(buf + pos + done, chunk - done);
+            pos += chunk;
+        } else {
+            f2fs_u32 addr = 0, run = 0;
+            ULONG blocks = left / F2FS_BLKSIZE, bytes;
+            int err = f2fs_bmap(&vcb->vol, &fcb->ii, at / F2FS_BLKSIZE, &addr, &run);
+            if (err) {
+                F2LOG("ino %u bmap %llu failed: %d", fcb->ii.ino, at / F2FS_BLKSIZE, err);
+                status = f2fs_status(err);
+                break;
+            }
+            if (run < blocks)
+                blocks = run;
+            bytes = blocks * F2FS_BLKSIZE;
+            if (!addr) {
+                RtlZeroMemory(buf + pos, bytes);
+            } else {
+                status = f2fs_device_read_mdl(vcb->target, (ULONGLONG)addr * F2FS_BLKSIZE, mdl, pos, bytes);
+                if (!NT_SUCCESS(status)) {
+                    F2LOG("ino %u device read of block %u+%lu failed %#x", fcb->ii.ino, addr, blocks, status);
+                    break;
+                }
+            }
+            pos += bytes;
+        }
+    }
+    if (bounce)
+        f2fs_free(bounce);
+    return status;
+}
+
 static NTSTATUS read_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, LONGLONG off, ULONG len, BOOLEAN paging,
                                ULONG_PTR *info)
 {
     LONGLONG size = fcb->header.FileSize.QuadPart;
     ULONG want = (off + len > size) ? (ULONG)(size - off) : len;
-    f2fs_u32 done = 0;
     NTSTATUS status;
     UCHAR *buf;
-    int err;
 
     buf = f2fs_map_user_buffer(irp, len, IoWriteAccess, &status);
     if (!NT_SUCCESS(status))
         return status;
-    err = f2fs_read(&vcb->vol, &fcb->ii, (f2fs_u64)off, buf, want, &done);
-    if (err) {
-        F2LOG("ino %u read %lld+%lu failed: %d", fcb->ii.ino, off, want, err);
-        return f2fs_status(err);
-    }
-    if (done < len)
-        RtlZeroMemory(buf + done, len - done);     /* past EOF (paging I/O reads whole pages) */
-    *info = paging ? len : done;
+    /* without an MDL (kernel caller, no direct I/O) read_extents uses the bounce path only */
+    status = read_extents(vcb, fcb, off, want, irp->MdlAddress, buf);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (want < len)
+        RtlZeroMemory(buf + want, len - want);     /* past EOF (paging I/O reads whole pages) */
+    *info = paging ? len : want;
     return STATUS_SUCCESS;
 }
 

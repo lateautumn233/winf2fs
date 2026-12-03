@@ -87,6 +87,11 @@ winf2fs/
   任何回调都不能独占文件 FCB 的 main_resource，否则见下面的死锁。
 - 下层读 `f2fs_device_read` 必须用异步 IRP + 完成例程：它会在分页 I/O（APC_LEVEL）里被调用，
   IoBuildSynchronousFsdRequest 的 APC 完成在那里永远投不进去。
+- 文件数据读（`read.c` 的 read_extents）：整块部分按 f2fs_bmap 的连续区段，用 `f2fs_device_read_mdl`
+  把**原请求 MDL 的部分 MDL**（IoBuildPartialMdl）发给下层，洞直接清零；不对齐的头尾、inline 数据、
+  没有 MDL 的内核调用者走核心库 + 4 KiB bounce。**绝不能对分页读的页再做 MmProbeAndLockPages
+  (IoWriteAccess)**：会把 PFN 标脏，映像节页被 modified page writer 扫到即蓝屏 0x1A/0x8840。
+  `f2fs_device_read`（会探测锁页）只用于核心库自己的池缓冲。
 - 卸卷：FsRtlNotifyCleanupAll → 对每个 FCB MmFlushImageSection + CcPurgeCacheSection（期间给
   open_files 加 1，防止由此触发的 close 把 VCB 删掉）→ 给真实设备换上新 VPB。最后一个文件对象关闭时
   删 VCB，同时释放换下来的旧 VPB。
@@ -99,6 +104,11 @@ winf2fs/
   经 daemon 配置事务给 Windows VM（id 33a5c535…）的 extra_options 追加 `--block <img>,lock=false`，
   其余设置不变。手机 adb 序列号由 `WINF2FS_PHONE` 指定，默认 192.168.1.203:33445。
 - 客户机日志：驱动写入 256 KiB 环形缓冲，`f2fsctl log` 读取，同时输出到 DbgPrintEx。
+- 可执行文件：`tests/guest/exec/build.sh` 编 hello.exe + helper.dll，mkimage.sh 放进每个分区的 `exec/`。
+- 换镜像不重启 VM：客户机 `Set-Disk -Number 1 -IsOffline $true` → `tools/vmdisk.py push --live IMG`
+  （同 inode 原地覆盖，crosvm 一直开着这个文件）→ `-IsOffline $false`。普通 `push` 是 mv 换 inode，要重启 VM。
+- 内存压力：客户机里起一个 PowerShell 分配并触碰"空闲内存 + 1 GB"，逼 modified page writer 扫脏页；
+  映射/分页路径的 MDL 问题平时不一定暴露，这样能复现。
 - 客户机校验：`tests/guest/run.sh` 编 verify.exe、把清单转成 TSV 拷进客户机、按卷标找盘符逐项比对；
   `VERIFY_VERBOSE=1 VERIFY_TAIL="n +1"` 逐项打印，用来定位挂起的条目。
 - Driver Verifier：`VERIFIER=1 tools/deploy.sh`；池统计用 `verifier /query`，稳态应只剩真实设备上的
