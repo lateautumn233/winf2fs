@@ -2,6 +2,23 @@
 
 按日期倒序追加；阶段定义见 `plan.md`，技术细节见 `design.md`。
 
+## 2026-12-04 f2fsvd 多线程 + PE 内性能实测
+
+DiskSpd（`tests/boot/bench.cmd`，-Sh 无缓存直写），PE 从 f2fs 上的 VHDX 启动：
+
+| 测试 | 1 线程 | 8 线程 | 物理盘 #0 |
+|---|---|---|---|
+| 1M 顺序写 QD8 | 1509 MiB/s | 1847 MiB/s（FUA 已生效） | — |
+| 1M 顺序读 QD8 | 2233 MiB/s | 4679 MiB/s | 1618 MiB/s |
+| 4K 随机读 QD32×4 | 5719 IOPS | 28360 IOPS | 9813 IOPS |
+| 4K 随机写 QD32×4 | 4218 IOPS | 29384 IOPS | — |
+| 4K 随机读 QD1 | — | 1594 IOPS，0.63 ms | 4303 IOPS，0.23 ms |
+| 4K 随机读 QD16 | — | 26102 IOPS | 19692 IOPS |
+
+- 经 f2fsvd 的数字高于物理盘不代表更快：测试文件刚写过，在手机页缓存里；物理盘测的是整盘冷数据。要公平对比需先清宿主缓存。
+- 物理盘 4K 随机读到 QD16 仍在上升（4.3k→19.7k），没有拐点；8 线程在高 QD 下可能偏少。
+- QD1 每个 IO 比物理盘多约 0.4 ms：请求交给工作线程要唤醒另一个 vCPU，Gunyah 上空闲 vCPU 唤醒本身约 0.4 ms。改成在派发线程里直接异步下发可以去掉这一跳。
+
 ## 2026-12-04 VHDX 启动 V3：PE 桌面
 
 - 新增 f2fsvd.sys（`boot/vd/`，`./build.sh vd`）：boot-start 总线驱动，轮询磁盘找 f2fs 分区里的 /vhd/pe.vhdx，
