@@ -7,9 +7,12 @@
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 vd -Driver C:\f2fsvd.sys
 #     install f2fsvd.sys into PE as a boot-start driver (V3: the kernel half of booting the VHDX from f2fs)
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 novd       remove it again
+#   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 driver -Inf oem3.inf[,...]
+#     add drivers installed in this VM (published names, see pnputil /enum-drivers) to PE, e.g. vioinput
+#     for the touch screen, keyboard and mouse
 # The VHDX is attached through the f2fs driver's in-place writes (InPlaceWrite=1 while this runs).
-param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show', 'vd', 'novd')][string]$Action,
-      [string]$Driver = 'C:\f2fsvd.sys', [string]$VhdxPath = '')
+param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show', 'vd', 'novd', 'driver')][string]$Action,
+      [string]$Driver = 'C:\f2fsvd.sys', [string]$VhdxPath = '', [string[]]$Inf = @())
 $ErrorActionPreference = 'Stop'
 $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\f2fs'
 
@@ -39,7 +42,18 @@ try {
         bcdedit /store $bcd /ems '{default}' $(if ($on) { 'on' } else { 'off' }) | Out-Null
         bcdedit /store $bcd /set '{default}' sos $(if ($on) { 'on' } else { 'off' }) | Out-Null
     }
-    if ($Action -ne 'show') {
+    if ($Action -eq 'driver') {
+        foreach ($name in ($Inf -split ',' | Where-Object { $_ })) {   # -File passes a list as one string
+            $dir = "$($sys.DriveLetter):\pe-driver-$name"      # C: of this VM is nearly full; PE's volume is not
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dir
+            New-Item -ItemType Directory $dir | Out-Null
+            pnputil /export-driver $name $dir | Out-Null
+            dism /Image:"$($sys.DriveLetter):\" /Add-Driver /Driver:$dir /Recurse /ForceUnsigned /ScratchDir:"$($sys.DriveLetter):\" |
+                Select-String 'Installing|successfully|Error'
+            Remove-Item -Recurse -Force $dir
+        }
+    }
+    if ($Action -notin 'show', 'driver') {
         $sysfile = "$($sys.DriveLetter):\Windows\System32\drivers\f2fsvd.sys"
         if ($Action -eq 'vd') { Copy-Item -Force $Driver $sysfile }
         if ($Action -eq 'novd') { Remove-Item -Force -ErrorAction SilentlyContinue $sysfile }
