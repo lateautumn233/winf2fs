@@ -19,7 +19,7 @@ f2fs 的元数据也被 HWKM 包装密钥加密。本项目先完成"不加密 f
 
 ```
 winf2fs/
-  build.sh            统一构建入口（all | host | sign）
+  build.sh            统一构建入口（默认构建并签名 | nosign | host）
   core/               可移植 f2fs 只读核心（无 libc，宿主与内核共用）
   driver/sys/         Windows 文件系统驱动 f2fs.sys
   driver/ctl/         客户机工具 f2fsctl.exe（读日志、准备卸载）
@@ -76,10 +76,32 @@ winf2fs/
 - 卸载：IoRegisterFileSystem 会持有设备引用，必须在卸载前注销（IOCTL_F2FS_PREPARE_UNLOAD）。
   但即使注销后，`sc stop` 仍停在 STOP_PENDING，原因待查（见 progress.md）。
 
-## 6. 测试环境
+## 6. 驱动结构与并发约定
+
+- 设备对象：控制设备 `\Device\F2fsCtl`（日志/卸载 IOCTL）、文件系统设备 `\F2fs`（收挂载请求）、
+  每个卷一个卷设备（扩展里是 VCB）。
+- FCB 一个 inode 一个，挂在 `vcb->fcbs`（FAST_MUTEX 保护，读 inode 在锁外）；CCB 一个文件对象一个。
+- 核心库的 `f2fs_volume` 挂载后只读，所有缓冲按调用分配，**不需要任何锁**，可多线程并发调用。
+- 锁：main_resource 只在缓存读（共享，跨 CcCopyRead）和目录枚举（独占，仅目录 FCB，目录不进缓存）时拿；
+  paging_resource 只在 section/flush/mod-write 回调里共享拿；预读回调不拿锁，只设 top-level IRP。
+  任何回调都不能独占文件 FCB 的 main_resource，否则见下面的死锁。
+- 下层读 `f2fs_device_read` 必须用异步 IRP + 完成例程：它会在分页 I/O（APC_LEVEL）里被调用，
+  IoBuildSynchronousFsdRequest 的 APC 完成在那里永远投不进去。
+- 卸卷：FsRtlNotifyCleanupAll → 对每个 FCB MmFlushImageSection + CcPurgeCacheSection（期间给
+  open_files 加 1，防止由此触发的 close 把 VCB 删掉）→ 给真实设备换上新 VPB。最后一个文件对象关闭时
+  删 VCB，同时释放换下来的旧 VPB。
+- 只读卷：写类请求返回 STATUS_MEDIA_WRITE_PROTECTED；`System Volume Information` 的创建请求被拒是正常日志。
+
+## 7. 测试环境
 
 - 宿主：`tests/image/mkimage.sh` 用 loop 设备 + 内核 f2fs 生成镜像和清单，`fsck.f2fs` 校验。
 - 客户机：`tools/vmdisk.py push/attach` 把镜像放到手机 `/data/media/0/DroidVM/winf2fs/f2fs-test.img`，
   经 daemon 配置事务给 Windows VM（id 33a5c535…）的 extra_options 追加 `--block <img>,lock=false`，
   其余设置不变。手机 adb 序列号由 `WINF2FS_PHONE` 指定，默认 192.168.1.203:33445。
 - 客户机日志：驱动写入 256 KiB 环形缓冲，`f2fsctl log` 读取，同时输出到 DbgPrintEx。
+- 客户机校验：`tests/guest/run.sh` 编 verify.exe、把清单转成 TSV 拷进客户机、按卷标找盘符逐项比对；
+  `VERIFY_VERBOSE=1 VERIFY_TAIL="n +1"` 逐项打印，用来定位挂起的条目。
+- Driver Verifier：`VERIFIER=1 tools/deploy.sh`；池统计用 `verifier /query`，稳态应只剩真实设备上的
+  备用 VPB（每卷 96 字节）。
+- 挂起排查：guest 里线程卡在 Wait/Executive 且杀不掉时，用 PowerShell `Start-Job` + `Wait-Job -Timeout`
+  分步试（目录、打开、缓存读、非缓存读、裸盘读），能很快区分是锁、分页 I/O 还是磁盘。

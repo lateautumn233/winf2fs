@@ -2,6 +2,7 @@
 # Install / update f2fs.sys in the DroidVM Windows guest over SSH (the guest's SSH shell is PowerShell).
 #   tools/deploy.sh            copy build/arm64/{f2fs.sys,f2fsctl.exe}, point the service at the new file,
 #                              reboot the guest if an older driver is loaded, start the service, print the log
+#   VERIFIER=1 tools/deploy.sh   same, with Driver Verifier (/standard) on the new image (always reboots)
 #   tools/deploy.sh stop       try to unload (f2fsctl unload + sc stop; currently stays STOP_PENDING, see progress.md)
 #   tools/deploy.sh log        print the driver log
 #   tools/deploy.sh reboot     reboot the guest and wait for SSH
@@ -56,7 +57,12 @@ install() {
     else
         guest "sc.exe config f2fs binPath= $DIR\\$name" >/dev/null
     fi
-    if [[ "$(state)" != Stopped ]]; then
+    if [[ -n "${VERIFIER:-}" ]]; then
+        # verifier settings name the image file, so they follow every new build and need a reboot
+        guest "verifier.exe /standard /driver $name | Out-Null; exit 0" >/dev/null  # exits 2: reboot required
+        echo "driver verifier set for $name: rebooting the guest"
+        reboot_guest
+    elif [[ "$(state)" != Stopped ]]; then
         echo "an older driver is loaded: rebooting the guest"
         reboot_guest
     fi

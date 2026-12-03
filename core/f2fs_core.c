@@ -432,7 +432,8 @@ int f2fs_inode_readable(const struct f2fs_inode_info *ii)
 {
     if ((ii->flags & F2FS_ENCRYPT_FL) || (ii->advise & FADVISE_ENCRYPT_BIT))
         return F2FS_EUNSUPP;
-    if (ii->flags & F2FS_COMPR_FL)
+    /* on a directory the flag only means "compress new files"; the entries themselves are plain */
+    if ((ii->flags & F2FS_COMPR_FL) && (ii->mode & F2FS_S_IFMT) == F2FS_S_IFREG)
         return F2FS_EUNSUPP;
     return F2FS_OK;
 }

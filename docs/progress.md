@@ -4,6 +4,30 @@
 
 ## 2026-12-03
 
+### P2 Windows 只读 FSD —— 完成
+- `driver/sys/`：挂载识别、VCB/FCB/CCB、CREATE/CLEANUP/CLOSE、目录枚举（8 个信息类、通配符、续读）、
+  READ（Cc 缓存读 / MDL 读 / 非缓存 / 分页）、Fast I/O、信息查询、卷信息、字节范围锁、目录变更通知、
+  锁卷/卸卷/PnP、符号链接与特殊文件以 LX reparse point 呈现、Windows 非法字符映射到 U+F000 区。
+- 客户机全清单校验 `tests/guest/run.sh`：full 3366 项、phone 3363 项全部一致（大小、mtime、SHA-256、
+  reparse 目标、大小写不敏感打开、精确匹配优先、非缓存与缓存读一致、写打开返回 ERROR_WRITE_PROTECT），约 30 s。
+- Driver Verifier（/standard）下：全量校验、每卷 2 进程并发校验、反复读+卸卷 4 轮，均无蓝屏；
+  卸卷后卷对象 2 s 内删除，池分配不随轮数增长；带驱动重启干净（无 41/6008 事件）。
+- 未做：Explorer 图形界面浏览（需要看屏，留到 P3 一并看）。
+
+### P2 遇到的问题
+- **缓存读全局挂死**（verify.exe 卡在 Wait/Executive，之后两个卷所有需要分页读的缓存读都挂）：
+  `f2fs_device_read` 用 IoBuildSynchronousFsdRequest，完成要靠给发起线程投 APC；分页读在 APC_LEVEL /
+  预读线程里发出，APC 投不进去。改为异步 IRP + 自己的完成例程设事件、自己释放 IRP/MDL。
+- **潜在三方死锁**：Fast I/O 表没提供 section/flush/mod-write 回调时，FsRtl 默认独占 header.Resource；
+  别的进程映射文件（杀软扫描）时会排在持共享锁做 CcCopyRead 的读者后面，预读线程再排在它后面。
+  补齐回调（只共享拿 paging 资源），预读回调不拿任何 FCB 锁。
+- 带压缩标志的**目录**被当成不可读（ACCESS_DENIED）：压缩标志只对普通文件有意义。
+- 卸卷后 Cc/Mm 的流文件对象一直挂着（"12 file objects still open"），VCB 删不掉，带驱动重启时关机卡死
+  （VM 断网、只能强关）。卸卷时对每个 FCB 做 MmFlushImageSection + CcPurgeCacheSection 后解决。
+- 每次卸卷泄漏 96 字节：换下来的旧 VPB 归文件系统所有，删除 VCB 时要释放。
+- `build.sh` 默认不签名导致部署后 577；现在默认就签名（`nosign` 才不签）。
+  `VERIFIER=1 tools/deploy.sh` 会把 verifier 指向新文件名并重启。
+
 ### P1 可移植只读核心 —— 完成
 - `core/f2fs_layout.h`、`core/f2fs_core.{h,c}`：挂载（两份 superblock、sb_checksum、两个 cp pack 选新、
   cp_payload/large NAT bitmap）、NAT（journal 优先）、inode（extra_attr、flexible inline xattr、crtime）、
@@ -30,4 +54,5 @@
 - 手机/VM 状态：手机 adb 用 192.168.1.203:33445；DroidVM daemon 需要先启动 App；adbd 非 root，需 su。
 
 ### 下一步
-- P2：只读 FSD（挂载识别、VCB/FCB/CCB、CREATE、目录枚举、读、信息查询）。
+- P3：内存映射与执行（从 f2fs 卷运行 exe / 加载 dll / 映射大文件）。
+- 卸载 STOP_PENDING 仍未解决（见上）。

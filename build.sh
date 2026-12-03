@@ -1,8 +1,8 @@
 #!/bin/bash
 # winf2fs build entry point.
-#   ./build.sh            kernel driver f2fs.sys + guest tool f2fsctl.exe (Windows ARM64)
+#   ./build.sh            kernel driver f2fs.sys (signed with the win3d test certificate) + f2fsctl.exe
+#   ./build.sh nosign     same, unsigned (the guest refuses to load it: error 577)
 #   ./build.sh host       host test of the core library (Linux, ASan/UBSan)
-#   ./build.sh sign       build, then sign f2fs.sys with the win3d test certificate
 # Outputs in build/: build/arm64/{f2fs.sys,f2fs.pdb,f2fsctl.exe}, build/host/f2fs_host_test.
 # Reuses the WDK/SDK NuGet cache of win3d (unpacked by ~/crosvm/win3d/scripts/build/kmd.sh on its first run).
 set -euo pipefail
@@ -70,8 +70,8 @@ sign_sys() {
 }
 
 case "${1:-all}" in
-    all) build_sys; build_ctl ;;
+    all|sign) build_sys; build_ctl; sign_sys ;;
+    nosign) build_sys; build_ctl ;;
     host) build_host ;;
-    sign) build_sys; build_ctl; sign_sys ;;
-    *) echo "usage: $0 [all|host|sign]" >&2; exit 1 ;;
+    *) echo "usage: $0 [all|nosign|host]" >&2; exit 1 ;;
 esac

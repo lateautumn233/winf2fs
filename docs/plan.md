@@ -71,7 +71,7 @@ VHDX（背景见 `design.md` §1），但本计划只覆盖"不加密 f2fs"这�
 - CREATE/CLEANUP/CLOSE、DIRECTORY_CONTROL（各信息类）、READ（缓存 CcCopyRead、非缓存、分页）、
   QUERY_INFORMATION、QUERY_VOLUME_INFORMATION、FILE_SYSTEM_CONTROL（锁卷/卸载/is_volume_mounted）、
   写类请求统一返回 STATUS_MEDIA_WRITE_PROTECTED。
-- 测试：盘符出现、Explorer 浏览、`tests/guest/verify.ps1` 全清单一致、反复挂/卸不泄漏。
+- 测试：盘符出现、Explorer 浏览、`tests/guest/run.sh`（verify.exe）全清单一致、反复挂/卸不泄漏。
 
 退出条件：全清单一致；Driver Verifier（标准设置）下跑完验证不蓝屏。
 

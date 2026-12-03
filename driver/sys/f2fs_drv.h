@@ -5,21 +5,112 @@
 
 #include <ntifs.h>
 #include <ntstrsafe.h>
+#include <ntdddisk.h>
 
 #include "f2fs_core.h"
 #include "f2fs_ioctl.h"
 
 #define F2FS_POOL_TAG 'sf2F'
 
+#ifndef IO_REPARSE_TAG_LX_SYMLINK
+#define IO_REPARSE_TAG_LX_SYMLINK 0xA000001DL
+#endif
+#ifndef IO_REPARSE_TAG_AF_UNIX
+#define IO_REPARSE_TAG_AF_UNIX 0x80000023L
+#endif
+#ifndef IO_REPARSE_TAG_LX_FIFO
+#define IO_REPARSE_TAG_LX_FIFO 0x80000024L
+#endif
+#ifndef IO_REPARSE_TAG_LX_CHR
+#define IO_REPARSE_TAG_LX_CHR 0x80000025L
+#endif
+#ifndef IO_REPARSE_TAG_LX_BLK
+#define IO_REPARSE_TAG_LX_BLK 0x80000026L
+#endif
+
+enum f2fs_node_type {
+    F2FS_NODE_VCB = 0xF201,
+    F2FS_NODE_FCB = 0xF202,
+    F2FS_NODE_CCB = 0xF203,
+};
+
+/* VCB flags */
+#define VCB_LOCKED      0x01
+#define VCB_DISMOUNTED  0x02
+#define VCB_VPB_SWAPPED 0x04   /* vcb->vpb was replaced on the real device by a spare; freed at teardown */
+
+/* FCB flags */
+#define FCB_VOLUME      0x01   /* the volume itself (DASD opens) */
+
 struct f2fs_global {
     PDRIVER_OBJECT driver;
-    PDEVICE_OBJECT fs_device;      /* \Device\F2fs, registered with IoRegisterFileSystem */
+    PDEVICE_OBJECT fs_device;      /* \F2fs, registered with IoRegisterFileSystem */
     PDEVICE_OBJECT ctl_device;     /* \Device\F2fsCtl, log and control IOCTLs */
     volatile LONG mounted_volumes;
     BOOLEAN fs_registered;
+    FAST_IO_DISPATCH fast_io;
+    CACHE_MANAGER_CALLBACKS cc_callbacks;
 };
 
 extern struct f2fs_global g_f2fs;
+
+typedef struct _F2FS_VCB F2FS_VCB;
+
+/*
+ * One per open stream (inode). FsContext of every file object points here, so the FsRtl header must
+ * come first. The inode block is read once and stays read-only for the FCB's lifetime.
+ */
+typedef struct _F2FS_FCB {
+    FSRTL_ADVANCED_FCB_HEADER header;
+    FAST_MUTEX header_mutex;
+    SECTION_OBJECT_POINTERS section;
+    ERESOURCE main_resource;
+    ERESOURCE paging_resource;
+    F2FS_VCB *vcb;
+    LIST_ENTRY link;              /* in vcb->fcbs */
+    LONG refs;                    /* file objects not yet closed (+1 for the root held by the VCB) */
+    LONG handles;                 /* open handles (cleanup not yet seen) */
+    ULONG flags;
+    SHARE_ACCESS share;
+    FILE_LOCK lock;
+    ULONG attributes;             /* FILE_ATTRIBUTE_* */
+    ULONG reparse_tag;            /* IO_REPARSE_TAG_LX_* for non-regular, non-directory inodes */
+    struct f2fs_inode_info ii;
+} F2FS_FCB;
+
+/* One per file object (FsContext2) */
+typedef struct _F2FS_CCB {
+    USHORT node_type;
+    UNICODE_STRING path;          /* full path as opened, e.g. "\dir\file" (FileNameInformation, notify) */
+    UNICODE_STRING pattern;       /* directory search pattern (upcased when it has wildcards) */
+    BOOLEAN pattern_set;
+    BOOLEAN pattern_wild;
+    BOOLEAN pattern_all;          /* "*" or none: every entry matches */
+    ULONG dir_phase;              /* 0: "." next, 1: ".." next, 2: entries from dir_pos */
+    ULONGLONG dir_pos;            /* f2fs_readdir resume cursor */
+} F2FS_CCB;
+
+struct _F2FS_VCB {
+    USHORT node_type;
+    PDEVICE_OBJECT volume_device; /* our volume device object; the VCB is its extension */
+    PDEVICE_OBJECT target;        /* device the volume is read from (MountVolume.DeviceObject) */
+    PDEVICE_OBJECT real_device;   /* vpb->RealDevice */
+    PVPB vpb;
+    ULONG sector_size;
+    ULONGLONG device_bytes;
+    ULONG serial;
+    ULONG flags;
+    PFILE_OBJECT locked_by;
+    struct f2fs_volume vol;
+    FAST_MUTEX fcb_lock;          /* fcbs list */
+    LIST_ENTRY fcbs;
+    volatile LONG open_files;     /* file objects of this volume not yet closed */
+    volatile LONG open_handles;   /* handles not yet cleaned up */
+    LIST_ENTRY notify_list;
+    PNOTIFY_SYNC notify_sync;
+    F2FS_FCB *root;
+    F2FS_FCB volume_fcb;          /* FsContext of volume (DASD) opens */
+};
 
 /* log.c */
 void f2fs_log_init(void);
@@ -28,5 +119,61 @@ ULONG f2fs_log_drain(char *out, ULONG size);
 ULONG f2fs_log_dropped(void);
 
 #define F2LOG(fmt, ...) f2fs_log("%s: " fmt "\n", __func__, ##__VA_ARGS__)
+
+/* util.c */
+void *f2fs_alloc(SIZE_T size);
+void f2fs_free(void *p);
+NTSTATUS f2fs_status(int core_err);
+NTSTATUS f2fs_device_read(PDEVICE_OBJECT dev, ULONGLONG offset, void *buf, ULONG len);
+NTSTATUS f2fs_device_ioctl(PDEVICE_OBJECT dev, ULONG code, void *in, ULONG in_len, void *out, ULONG out_len);
+void *f2fs_map_user_buffer(PIRP irp, ULONG len, LOCK_OPERATION op, NTSTATUS *status);
+NTSTATUS f2fs_complete(PIRP irp, NTSTATUS status, ULONG_PTR info);
+LONGLONG f2fs_nt_time(f2fs_u64 sec, f2fs_u32 nsec);
+
+/* names.c */
+#define F2FS_MAX_NAME_WCHARS 512
+NTSTATUS f2fs_name_to_nt(const f2fs_u8 *name, f2fs_u32 len, PWCHAR out, ULONG out_chars, ULONG *out_len_chars);
+NTSTATUS f2fs_name_from_nt(PCWSTR name, ULONG chars, f2fs_u8 *out, ULONG out_cap, ULONG *out_len);
+NTSTATUS f2fs_lookup_nt(F2FS_VCB *vcb, const struct f2fs_inode_info *dir, PCUNICODE_STRING name,
+                        BOOLEAN case_sensitive, f2fs_u32 *ino);
+
+/* fcb.c */
+NTSTATUS f2fs_fcb_get(F2FS_VCB *vcb, f2fs_u32 ino, F2FS_FCB **out);
+void f2fs_fcb_release(F2FS_VCB *vcb, F2FS_FCB *fcb);
+void f2fs_fcb_init_volume(F2FS_VCB *vcb);
+void f2fs_fcb_free_volume(F2FS_VCB *vcb);
+F2FS_CCB *f2fs_ccb_alloc(PCUNICODE_STRING path);
+void f2fs_ccb_free(F2FS_CCB *ccb);
+ULONG f2fs_inode_attributes(const struct f2fs_inode_info *ii, ULONG *reparse_tag);
+
+/* fsctl.c */
+NTSTATUS f2fs_fs_control(PDEVICE_OBJECT dev, PIRP irp);
+NTSTATUS f2fs_pnp(F2FS_VCB *vcb, PIRP irp);
+void f2fs_vcb_try_teardown(F2FS_VCB *vcb);
+
+/* create.c */
+NTSTATUS f2fs_create(F2FS_VCB *vcb, PIRP irp);
+NTSTATUS f2fs_cleanup(F2FS_VCB *vcb, PIRP irp);
+NTSTATUS f2fs_close(F2FS_VCB *vcb, PIRP irp);
+
+/* dirctrl.c */
+NTSTATUS f2fs_directory_control(F2FS_VCB *vcb, PIRP irp);
+
+/* read.c */
+NTSTATUS f2fs_irp_read(F2FS_VCB *vcb, PIRP irp);
+void f2fs_fast_io_init(void);
+
+/* info.c */
+NTSTATUS f2fs_query_information(F2FS_VCB *vcb, PIRP irp);
+NTSTATUS f2fs_set_information(F2FS_VCB *vcb, PIRP irp);
+NTSTATUS f2fs_query_volume_information(F2FS_VCB *vcb, PIRP irp);
+NTSTATUS f2fs_lock_control(F2FS_VCB *vcb, PIRP irp);
+NTSTATUS f2fs_get_reparse_point(F2FS_FCB *fcb, void *out, ULONG out_len, ULONG_PTR *written);
+NTSTATUS f2fs_build_reparse_buffer(F2FS_FCB *fcb, PREPARSE_DATA_BUFFER *out);
+
+static inline BOOLEAN f2fs_is_volume_fcb(const F2FS_FCB *fcb)
+{
+    return (fcb->flags & FCB_VOLUME) != 0;
+}
 
 #endif
