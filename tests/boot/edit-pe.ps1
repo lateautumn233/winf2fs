@@ -7,11 +7,14 @@
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 vd -Driver C:\f2fsvd.sys
 #     install f2fsvd.sys into PE as a boot-start driver (V3: the kernel half of booting the VHDX from f2fs)
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 novd       remove it again
+#   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 fs -Driver C:\f2fs.sys
+#     install the f2fs file system driver (and C:\f2fsctl.exe when there) into PE, read-only (no InPlaceWrite):
+#     the partition holding the VHDX shows up as a drive; PE must not write to it while booted from it
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 driver -Inf oem3.inf[,...]
 #     add drivers installed in this VM (published names, see pnputil /enum-drivers) to PE, e.g. vioinput
 #     for the touch screen, keyboard and mouse
 # The VHDX is attached through the f2fs driver's in-place writes (InPlaceWrite=1 while this runs).
-param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show', 'vd', 'novd', 'driver')][string]$Action,
+param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show', 'vd', 'novd', 'driver', 'fs')][string]$Action,
       [string]$Driver = 'C:\f2fsvd.sys', [string]$VhdxPath = '', [string[]]$Inf = @())
 $ErrorActionPreference = 'Stop'
 $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\f2fs'
@@ -53,7 +56,29 @@ try {
             Remove-Item -Recurse -Force $dir
         }
     }
-    if ($Action -notin 'show', 'driver') {
+    if ($Action -eq 'fs') {
+        $root = "$($sys.DriveLetter):\Windows\System32"
+        Copy-Item -Force $Driver "$root\drivers\f2fs.sys"
+        $ctl = Join-Path (Split-Path $Driver) 'f2fsctl.exe'
+        if (Test-Path $ctl) { Copy-Item -Force $ctl "$root\f2fsctl.exe" }
+        reg load HKLM\PE_SYSTEM $hive | Out-Null
+        try {
+            $svc = 'HKLM\PE_SYSTEM\ControlSet001\Services\f2fs'
+            reg add $svc /v Type /t REG_DWORD /d 2 /f | Out-Null                 # file system driver
+            # system start: registered before anything opens the partition; with automatic start (the
+            # service manager, later) PE had already mounted it as RAW
+            reg add $svc /v Start /t REG_DWORD /d 1 /f | Out-Null
+            reg add $svc /v ErrorControl /t REG_DWORD /d 1 /f | Out-Null
+            reg add $svc /v ImagePath /t REG_EXPAND_SZ /d 'System32\drivers\f2fs.sys' /f | Out-Null
+            reg add $svc /v DisplayName /t REG_SZ /d 'f2fs' /f | Out-Null
+            cmd /c "reg delete $svc /v InPlaceWrite /f >nul 2>nul"
+            cmd /c "reg query $svc 2>nul"
+        } finally {
+            [gc]::Collect()
+            reg unload HKLM\PE_SYSTEM | Out-Null
+        }
+    }
+    if ($Action -notin 'show', 'driver', 'fs') {
         $sysfile = "$($sys.DriveLetter):\Windows\System32\drivers\f2fsvd.sys"
         if ($Action -eq 'vd') { Copy-Item -Force $Driver $sysfile }
         if ($Action -eq 'novd') { Remove-Item -Force -ErrorAction SilentlyContinue $sysfile }

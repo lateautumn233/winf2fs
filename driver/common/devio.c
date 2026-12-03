@@ -78,6 +78,12 @@ NTSTATUS f2fs_device_rw_mdl(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, P
     sp = IoGetNextIrpStackLocation(irp);
     sp->MajorFunction = major;
     sp->Flags = SL_OVERRIDE_VERIFY_VOLUME;
+    /*
+     * A write to a disk range under a mounted file system is refused (STATUS_ACCESS_DENIED) without this:
+     * f2fsvd.sys writes the VHDX through the disk while f2fs.sys may have the partition mounted.
+     */
+    if (major == IRP_MJ_WRITE)
+        sp->Flags |= SL_FORCE_DIRECT_WRITE;
     /* Parameters.Write has the same layout as Parameters.Read */
     sp->Parameters.Read.Length = len;
     sp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)offset;
