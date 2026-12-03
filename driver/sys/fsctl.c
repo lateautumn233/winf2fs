@@ -48,7 +48,7 @@ static const char *core_err_name(int err)
 }
 
 /* A DWORD under the service key (0 when missing); read at every mount so settings change without a reload */
-static ULONG read_dword(PCWSTR name)
+ULONG f2fs_read_dword(PCWSTR name)
 {
     ULONG value = 0, def = 0;
     RTL_QUERY_REGISTRY_TABLE table[2];
@@ -70,7 +70,7 @@ static ULONG read_dword(PCWSTR name)
 /* InPlaceWrite: enum f2fs_write_policy */
 static ULONG read_write_policy(void)
 {
-    ULONG value = read_dword(L"InPlaceWrite");
+    ULONG value = f2fs_read_dword(L"InPlaceWrite");
     return value <= F2FS_WRITE_ANY ? value : F2FS_WRITE_NONE;
 }
 
@@ -179,7 +179,7 @@ static NTSTATUS mount_volume(PIRP irp, PIO_STACK_LOCATION sp)
         vpb->VolumeLabelLength = n * sizeof(WCHAR);
     }
     vcb->write_policy = volume_write_policy(&vcb->vol);
-    g_f2fs.trace = read_dword(L"Trace") != 0;           /* log every create (debugging) */
+    g_f2fs.trace = f2fs_read_dword(L"Trace") != 0;           /* log every create (debugging) */
     vcb->vpb = vpb;
     vpb->DeviceObject = vdo;
     KeEnterCriticalRegion();
@@ -270,22 +270,30 @@ static void dismount(F2FS_VCB *vcb)
     if (vcb->write_policy != F2FS_WRITE_NONE)
         f2fs_device_flush(vcb->target);
 
-    spare = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VPB), 'bpVF');
+    /*
+     * Like FastFat: with no file object left on the VPB it is simply marked unmounted in place. Otherwise
+     * the old file objects still route through it, so the real device gets a spare VPB of ours for the
+     * next mount; teardown swaps the original back when it can (our allocation must not outlive us).
+     */
+    spare = f2fs_vpb_alloc_spare(vcb->real_device);
     IoAcquireVpbSpinLock(&irql);
-    if (spare && vcb->real_device->Vpb == vcb->vpb) {
-        spare->Type = IO_TYPE_VPB;
-        spare->Size = sizeof(VPB);
-        spare->RealDevice = vcb->real_device;
+    if (vcb->real_device->Vpb == vcb->vpb && vcb->vpb->ReferenceCount == 0) {
+        vcb->vpb->Flags &= ~(VPB_MOUNTED | VPB_LOCKED);
+        vcb->vpb->DeviceObject = NULL;
+        vcb->flags |= VCB_VPB_RELEASED;
+    } else if (spare && vcb->real_device->Vpb == vcb->vpb) {
         spare->Flags = vcb->vpb->Flags & VPB_REMOVE_PENDING;
         vcb->real_device->Vpb = spare;
+        vcb->spare_vpb = spare;
         spare = NULL;
         vcb->flags |= VCB_VPB_SWAPPED;
     }
     vcb->vpb->Flags &= ~VPB_LOCKED;
     IoReleaseVpbSpinLock(irql);
     if (spare)
-        ExFreePoolWithTag(spare, 'bpVF');
-    F2LOG("dismounted %p (%ld file objects still open)", vcb->volume_device, vcb->open_files);
+        f2fs_vpb_free(spare, NULL);
+    F2LOG("dismounted %p (%ld file objects still open, VPB %s)", vcb->volume_device, vcb->open_files,
+          (vcb->flags & VCB_VPB_SWAPPED) ? "swapped" : (vcb->flags & VCB_VPB_RELEASED) ? "released" : "kept");
 }
 
 /*
@@ -295,7 +303,6 @@ static void dismount(F2FS_VCB *vcb)
 void f2fs_vcb_try_teardown(F2FS_VCB *vcb)
 {
     F2FS_FCB *root;
-    PVPB vpb;
 
     if (!(vcb->flags & VCB_DISMOUNTED) || vcb->open_files)
         return;
@@ -317,11 +324,29 @@ void f2fs_vcb_try_teardown(F2FS_VCB *vcb)
     f2fs_unmount(&vcb->vol);
     InterlockedDecrement(&g_f2fs.mounted_volumes);
     F2LOG("volume %p deleted", vcb->volume_device);
-    /* a VPB swapped off the real device belongs to us now (FastFat frees it the same way) */
-    vpb = (vcb->flags & VCB_VPB_SWAPPED) ? vcb->vpb : NULL;
-    IoDeleteDevice(vcb->volume_device);
-    if (vpb)
-        ExFreePool(vpb);
+    /* the device object (and with it the VCB) may be freed by IoDeleteDevice: nothing reads vcb after it */
+    if (vcb->flags & VCB_VPB_SWAPPED) {
+        KIRQL irql;
+        PVPB spare = vcb->spare_vpb, old = vcb->vpb;     /* the VCB goes with its device object */
+        BOOLEAN back = FALSE;
+        IoAcquireVpbSpinLock(&irql);
+        if (vcb->real_device->Vpb == spare && !(spare->Flags & VPB_MOUNTED) && spare->ReferenceCount == 0) {
+            /* nobody mounted the spare: give the real device its VPB back */
+            vcb->vpb->Flags = spare->Flags & VPB_REMOVE_PENDING;
+            vcb->vpb->DeviceObject = NULL;
+            vcb->real_device->Vpb = vcb->vpb;
+            back = TRUE;
+        }
+        IoReleaseVpbSpinLock(irql);
+        IoDeleteDevice(vcb->volume_device);
+        if (back)
+            f2fs_vpb_free(spare, old);
+        else
+            f2fs_vpb_park(old, spare);            /* the spare is mounted: keep the original for unload */
+    } else {
+        IoDeleteDevice(vcb->volume_device);
+    }
+    f2fs_unload_continue();          /* an unload waiting for the last volume */
 }
 
 /* FSCTL_QUERY_FILE_REGIONS: all of a file is valid data (no valid data length below the file size) */
@@ -363,6 +388,34 @@ static NTSTATUS query_file_regions(F2FS_FCB *fcb, PIRP irp, PIO_STACK_LOCATION s
     out->Region[0].Usage = usage;
     out->Region[0].Reserved = 0;
     return f2fs_complete(irp, STATUS_SUCCESS, sizeof(*out));
+}
+
+/*
+ * Dismount every mounted volume (unload preparation). VCBs are pinned through open_files while the list
+ * lock is held and dismounted after it is released: purging may close file objects, and the last close
+ * tears the VCB down, which takes the list lock exclusively.
+ */
+void f2fs_dismount_all(void)
+{
+    F2FS_VCB *list[64];
+    ULONG n = 0;
+
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(&g_f2fs.vcbs_lock, TRUE);
+    for (PLIST_ENTRY e = g_f2fs.vcbs.Flink; e != &g_f2fs.vcbs && n < ARRAYSIZE(list); e = e->Flink) {
+        F2FS_VCB *vcb = CONTAINING_RECORD(e, F2FS_VCB, global_link);
+        if (!(vcb->flags & VCB_DISMOUNTED)) {
+            InterlockedIncrement(&vcb->open_files);
+            list[n++] = vcb;
+        }
+    }
+    ExReleaseResourceLite(&g_f2fs.vcbs_lock);
+    KeLeaveCriticalRegion();
+    for (ULONG i = 0; i < n; i++) {
+        dismount(list[i]);
+        InterlockedDecrement(&list[i]->open_files);
+        f2fs_vcb_try_teardown(list[i]);           /* may delete it */
+    }
 }
 
 static NTSTATUS user_fs_request(F2FS_VCB *vcb, PIRP irp, PIO_STACK_LOCATION sp)

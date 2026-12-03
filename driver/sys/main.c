@@ -13,6 +13,69 @@ DRIVER_INITIALIZE DriverEntry;
 static DRIVER_UNLOAD f2fs_unload;
 static DRIVER_DISPATCH f2fs_dispatch;
 
+/* Log every device object of the driver: what an unload is waiting for */
+static void log_devices(void)
+{
+    for (PDEVICE_OBJECT d = g_f2fs.driver->DeviceObject; d; d = d->NextDevice) {
+        const char *what = d == g_f2fs.ctl_device ? "control" : d == g_f2fs.fs_device ? "file system" : "volume";
+        F2LOG("%s device %p: refs %ld, attached %p, flags %#lx", what, d, d->ReferenceCount, d->AttachedDevice,
+              d->Flags);
+    }
+}
+
+/*
+ * IOCTL_F2FS_PREPARE_UNLOAD: stop taking new mounts, dismount every volume and delete our device objects.
+ *
+ * IoRegisterFileSystem marks the driver object DRVO_BASE_FILESYSTEM_DRIVER for good (unregistering does
+ * not clear it), and for such a driver IopCheckUnloadDriver calls DriverUnload only when the driver has
+ * no device object left; otherwise it just marks the devices unload-pending, after which the control
+ * device refuses requests (433) and nothing would ever delete them. So the devices go here, and
+ * "sc stop" then unloads at once (or as soon as the last volume device is gone). If files are still
+ * open on a volume the request stays armed: the last volume teardown deletes the devices, and a
+ * pending "sc stop" completes by itself. After this the driver does nothing until it is restarted.
+ */
+static NTSTATUS prepare_unload(void)
+{
+    if (g_f2fs.fs_registered) {
+        IoUnregisterFileSystem(g_f2fs.fs_device);
+        g_f2fs.fs_registered = FALSE;
+        F2LOG("file system unregistered");
+    }
+    if (g_f2fs.shutdown_registered) {
+        IoUnregisterShutdownNotification(g_f2fs.fs_device);
+        g_f2fs.shutdown_registered = FALSE;
+    }
+    g_f2fs.unload_requested = TRUE;
+    f2fs_dismount_all();
+    log_devices();
+    if (g_f2fs.mounted_volumes) {
+        /* the last volume teardown finishes the job (f2fs_unload_continue) */
+        F2LOG("%ld volume(s) still have open files; the devices go when they close", g_f2fs.mounted_volumes);
+        return STATUS_DEVICE_BUSY;
+    }
+    f2fs_unload_continue();
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Once an unload was requested and no volume is left: delete the control and file system devices (once).
+ * Their pointers stay valid for dispatch until the last reference goes (an open f2fsctl handle).
+ */
+void f2fs_unload_continue(void)
+{
+    UNICODE_STRING link = RTL_CONSTANT_STRING(F2FS_CTL_SYMLINK_NAME);
+
+    if (!g_f2fs.unload_requested || g_f2fs.mounted_volumes)
+        return;
+    if (InterlockedExchange8((volatile CHAR *)&g_f2fs.devices_deleted, TRUE))
+        return;
+    f2fs_vpb_restore_all();          /* no spare VPB of ours may outlive the driver */
+    IoDeleteSymbolicLink(&link);
+    IoDeleteDevice(g_f2fs.fs_device);
+    IoDeleteDevice(g_f2fs.ctl_device);
+    F2LOG("devices deleted: sc stop unloads the driver now");
+}
+
 static NTSTATUS ctl_device_control(PIRP irp, PIO_STACK_LOCATION sp)
 {
     ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
@@ -33,14 +96,7 @@ static NTSTATUS ctl_device_control(PIRP irp, PIO_STACK_LOCATION sp)
         return f2fs_complete(irp, STATUS_SUCCESS, sizeof(*info));
     }
     case IOCTL_F2FS_PREPARE_UNLOAD:
-        if (g_f2fs.mounted_volumes)
-            return f2fs_complete(irp, STATUS_DEVICE_BUSY, 0);
-        if (g_f2fs.fs_registered) {
-            IoUnregisterFileSystem(g_f2fs.fs_device);
-            g_f2fs.fs_registered = FALSE;
-            F2LOG("file system unregistered");
-        }
-        return f2fs_complete(irp, STATUS_SUCCESS, 0);
+        return f2fs_complete(irp, prepare_unload(), 0);
     default:
         return f2fs_complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
@@ -151,22 +207,34 @@ static NTSTATUS f2fs_dispatch(PDEVICE_OBJECT dev, PIRP irp)
     return status;
 }
 
+/* Store a DWORD under the service key: the log is gone once the driver unloads, the registry is not
+ * (LastUnload: 0 while loaded, 1 once DriverUnload ran; tools/deploy.sh checks it) */
+static void mark_registry(PCWSTR name, ULONG value)
+{
+    if (g_f2fs.registry_path.Buffer)
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, g_f2fs.registry_path.Buffer, name, REG_DWORD, &value,
+                              sizeof(value));
+}
+
 static void f2fs_unload(PDRIVER_OBJECT driver)
 {
     UNICODE_STRING link = RTL_CONSTANT_STRING(F2FS_CTL_SYMLINK_NAME);
 
     UNREFERENCED_PARAMETER(driver);
     F2LOG("unload");
-    if (g_f2fs.fs_device) {
-        if (g_f2fs.shutdown_registered)
-            IoUnregisterShutdownNotification(g_f2fs.fs_device);
-        if (g_f2fs.fs_registered)
-            IoUnregisterFileSystem(g_f2fs.fs_device);
-        IoDeleteDevice(g_f2fs.fs_device);
+    mark_registry(L"LastUnload", 1);
+    if (!g_f2fs.devices_deleted) {      /* otherwise prepare_unload took them down already */
+        if (g_f2fs.fs_device) {
+            if (g_f2fs.shutdown_registered)
+                IoUnregisterShutdownNotification(g_f2fs.fs_device);
+            if (g_f2fs.fs_registered)
+                IoUnregisterFileSystem(g_f2fs.fs_device);
+            IoDeleteDevice(g_f2fs.fs_device);
+        }
+        IoDeleteSymbolicLink(&link);
+        if (g_f2fs.ctl_device)
+            IoDeleteDevice(g_f2fs.ctl_device);
     }
-    IoDeleteSymbolicLink(&link);
-    if (g_f2fs.ctl_device)
-        IoDeleteDevice(g_f2fs.ctl_device);
     ExDeleteResourceLite(&g_f2fs.vcbs_lock);
     if (g_f2fs.registry_path.Buffer)
         ExFreePoolWithTag(g_f2fs.registry_path.Buffer, F2FS_POOL_TAG);
@@ -183,6 +251,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     f2fs_log_init();
     g_f2fs.driver = driver;
     ExInitializeResourceLite(&g_f2fs.vcbs_lock);
+    f2fs_vpb_init();
     InitializeListHead(&g_f2fs.vcbs);
     /* keep the service key (NUL-terminated) for the per-mount InPlaceWrite lookup */
     g_f2fs.registry_path.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, registry->Length + sizeof(WCHAR),
@@ -217,6 +286,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     IoRegisterFileSystem(g_f2fs.fs_device);
     g_f2fs.fs_registered = TRUE;
 
+    mark_registry(L"LastUnload", 0);
     F2LOG("loaded, version %u, built " __DATE__ " " __TIME__, WINF2FS_VERSION);
     return STATUS_SUCCESS;
 

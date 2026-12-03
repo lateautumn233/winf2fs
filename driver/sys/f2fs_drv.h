@@ -37,7 +37,8 @@ enum f2fs_node_type {
 /* VCB flags */
 #define VCB_LOCKED      0x01
 #define VCB_DISMOUNTED  0x02
-#define VCB_VPB_SWAPPED 0x04   /* vcb->vpb was replaced on the real device by a spare; freed at teardown */
+#define VCB_VPB_SWAPPED 0x04   /* vcb->vpb was replaced on the real device by spare_vpb (see dismount) */
+#define VCB_VPB_RELEASED 0x08  /* vcb->vpb was unmounted in place (no file object referenced it) */
 
 /* FCB flags */
 #define FCB_VOLUME      0x01   /* the volume itself (DASD opens) */
@@ -49,6 +50,8 @@ struct f2fs_global {
     volatile LONG mounted_volumes;
     BOOLEAN fs_registered;
     BOOLEAN shutdown_registered;
+    BOOLEAN unload_requested;      /* f2fsctl unload ran: no new mounts, devices go with the last volume */
+    BOOLEAN devices_deleted;       /* the control and file system devices were deleted */
     BOOLEAN trace;                 /* Trace (DWORD under the service key): log every create */
     UNICODE_STRING registry_path;  /* service key, for the InPlaceWrite value */
     ERESOURCE vcbs_lock;           /* vcbs list (shutdown flush) */
@@ -110,6 +113,7 @@ struct _F2FS_VCB {
     PDEVICE_OBJECT target;        /* device the volume is read from (MountVolume.DeviceObject) */
     PDEVICE_OBJECT real_device;   /* vpb->RealDevice */
     PVPB vpb;
+    PVPB spare_vpb;               /* our VPB given to the real device at a swapping dismount */
     ULONG sector_size;
     ULONGLONG device_bytes;
     ULONG serial;
@@ -125,6 +129,16 @@ struct _F2FS_VCB {
     F2FS_FCB *root;
     F2FS_FCB volume_fcb;          /* FsContext of volume (DASD) opens */
 };
+
+/* main.c */
+void f2fs_unload_continue(void);
+
+/* vpb.c */
+void f2fs_vpb_init(void);
+PVPB f2fs_vpb_alloc_spare(PDEVICE_OBJECT real);
+void f2fs_vpb_free(PVPB vpb, PVPB heir);
+void f2fs_vpb_park(PVPB old, PVPB spare);
+void f2fs_vpb_restore_all(void);
 
 /* log.c */
 void f2fs_log_init(void);
@@ -173,6 +187,8 @@ NTSTATUS f2fs_pnp(F2FS_VCB *vcb, PIRP irp);
 void f2fs_vcb_try_teardown(F2FS_VCB *vcb);
 void f2fs_vcb_flush(F2FS_VCB *vcb, BOOLEAN purge);
 void f2fs_shutdown_flush(void);
+void f2fs_dismount_all(void);
+ULONG f2fs_read_dword(PCWSTR name);
 
 /* create.c */
 NTSTATUS f2fs_create(F2FS_VCB *vcb, PIRP irp);

@@ -4,7 +4,7 @@
  *   f2fsctl info          driver version, mounted volume count, dropped log bytes
  *   f2fsctl log           print and drain the driver's log ring
  *   f2fsctl log -f        keep draining until Ctrl+C
- *   f2fsctl unload        unregister the file system so that "sc stop f2fs" can unload the driver
+ *   f2fsctl unload        dismount all volumes and delete the devices so that "sc stop f2fs" unloads
  */
 #include <windows.h>
 #include <winioctl.h>
@@ -35,16 +35,6 @@ static int cmd_info(HANDLE h)
     return 0;
 }
 
-static int cmd_unload(HANDLE h)
-{
-    DWORD got = 0;
-    if (!DeviceIoControl(h, IOCTL_F2FS_PREPARE_UNLOAD, NULL, 0, NULL, 0, &got, NULL)) {
-        fprintf(stderr, "IOCTL_F2FS_PREPARE_UNLOAD failed: %lu (volumes still mounted?)\n", GetLastError());
-        return 1;
-    }
-    return 0;
-}
-
 static int cmd_log(HANDLE h, int follow)
 {
     static char buf[64 * 1024];
@@ -64,6 +54,22 @@ static int cmd_log(HANDLE h, int follow)
     }
 }
 
+/* Prepare the unload; the log is printed either way (afterwards the control device is gone) */
+static int cmd_unload(HANDLE h)
+{
+    DWORD got = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_F2FS_PREPARE_UNLOAD, NULL, 0, NULL, 0, &got, NULL);
+    DWORD err = GetLastError();
+
+    cmd_log(h, 0);
+    if (!ok) {
+        fprintf(stderr, "IOCTL_F2FS_PREPARE_UNLOAD failed: %lu (files still open on a volume?)\n", err);
+        return 1;
+    }
+    printf("ready: run \"sc stop f2fs\"\n");
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     HANDLE h;
@@ -72,6 +78,16 @@ int wmain(int argc, wchar_t **argv)
     if (argc < 2) {
         fprintf(stderr, "usage: f2fsctl info | log [-f] | unload\n");
         return 2;
+    }
+    if (!wcscmp(argv[1], L"unload")) {
+        /* an earlier unload request completed meanwhile (the last volume closed): the device is gone */
+        h = CreateFileW(L"\\\\.\\F2fsCtl", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
+            printf("control device already gone: run \"sc stop f2fs\"\n");
+            return 0;
+        }
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
     }
     h = open_ctl();
     if (h == INVALID_HANDLE_VALUE)

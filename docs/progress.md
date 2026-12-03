@@ -2,6 +2,24 @@
 
 按日期倒序追加；阶段定义见 `plan.md`，技术细节见 `design.md`。
 
+## 2026-12-04
+
+### 驱动卸载 —— 已修复
+- 现象：`sc stop` 永远 STOP_PENDING，DriverUnload 不被调用（DriverEntry/DriverUnload 往服务键写
+  `LastUnload` 证实）。二分实验：不注册文件系统能卸、只注册关机通知能卸、注册后立刻注销仍卡。
+- 根因（IDA 逆向客户机 ntoskrnl）：`IoRegisterFileSystem` 给驱动对象置 `DRVO_BASE_FILESYSTEM_DRIVER`
+  (0x80)，注销不清；`IopCheckUnloadDriver` 对带 0x80 的驱动只要还有任何设备对象就不调 DriverUnload，
+  只把设备标成卸载挂起——之后控制设备拒绝请求（433），谁也删不掉它们。
+- 修法：`f2fsctl unload`（IOCTL_F2FS_PREPARE_UNLOAD）注销文件系统和关机通知、卸下所有卷，然后**自己删掉
+  控制设备和文件系统设备**，`sc stop` 随即卸载。卷上还有打开的文件时请求保持"已武装"，最后一个卷
+  拆除时自动删设备，挂起的 `sc stop` 自行完成。`deploy.sh` 先尝试卸载，失败才重启；同一构建重部署约 10 s。
+- 卸载时 Driver Verifier 两次蓝屏 0xC4/0x62（卸载时还有 2 块池没释放）：卸卷时换给真实设备的备用 VPB
+  是我们分配的。改为：VPB 上没有文件对象时原地清 VPB_MOUNTED（不换，FastFat 做法）；必须换时记录备用
+  VPB，拆除时能换回就换回原 VPB；备用 VPB 已被新挂载占用则保留原 VPB，卸载时统一换回并释放（vpb.c）。
+  Verifier 下：持有文件卸卷再挂载 + 卸载两轮、完整只读校验、完整写测试、卸载，均无蓝屏。
+- 服务改为自动启动（`start= auto`）：之前手动启动，客户机重启后驱动没加载，Explorer 里 D:/E: 显示
+  空白、0 字节。`START=demand tools/deploy.sh` 可改回手动。
+
 ## 2026-12-03
 
 ### P4 原地写（VHDX 用）—— 完成
@@ -99,5 +117,5 @@
 ### 下一步
 - 计划内 P0–P4 全部完成。之后（plan.md "之后"）：手机 userdata 分区（类型 GUID 不是 Basic Data）、
   metadata 加密、原生启动链。
-- Explorer 图形界面浏览仍未看（需要看屏）；卸载 STOP_PENDING 仍未解决。
+- Explorer 图形界面浏览仍未看（需要看屏）。
 - 卸载 STOP_PENDING 仍未解决（见上）。

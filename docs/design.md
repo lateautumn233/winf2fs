@@ -73,8 +73,11 @@ winf2fs/
 - 文件系统驱动作为 `type= filesys start= demand` 服务安装即可（testsigning 下不需要 INF/CAT），
   ImagePath 存为 `\??\C:\winf2fs\f2fs-<sha>.sys`。
 - 已加载的驱动映像文件被锁，不能覆盖，所以每次构建换文件名。
-- 卸载：IoRegisterFileSystem 会持有设备引用，必须在卸载前注销（IOCTL_F2FS_PREPARE_UNLOAD）。
-  但即使注销后，`sc stop` 仍停在 STOP_PENDING，原因待查（见 progress.md）。
+- 卸载：`IoRegisterFileSystem` 给驱动对象置 DRVO_BASE_FILESYSTEM_DRIVER（0x80，注销不清），
+  `IopCheckUnloadDriver` 对这种驱动只要还有设备对象就不调 DriverUnload，只标卸载挂起（控制设备随后
+  返回 433）。所以卸载分两步：`f2fsctl unload` 注销、卸下所有卷、删除控制设备和文件系统设备；
+  再 `sc stop`。卷上还有打开文件时请求保持武装，最后一个卷拆除时自动完成。
+- 服务键下 `LastUnload`：DriverEntry 写 0、DriverUnload 写 1，用来确认卸载例程真的跑了。
 
 ## 6. 驱动结构与并发约定
 
@@ -92,9 +95,11 @@ winf2fs/
   没有 MDL 的内核调用者走核心库 + 4 KiB bounce。**绝不能对分页读的页再做 MmProbeAndLockPages
   (IoWriteAccess)**：会把 PFN 标脏，映像节页被 modified page writer 扫到即蓝屏 0x1A/0x8840。
   `f2fs_device_read`（会探测锁页）只用于核心库自己的池缓冲。
-- 卸卷：FsRtlNotifyCleanupAll → 对每个 FCB MmFlushImageSection + CcPurgeCacheSection（期间给
-  open_files 加 1，防止由此触发的 close 把 VCB 删掉）→ 给真实设备换上新 VPB。最后一个文件对象关闭时
-  删 VCB，同时释放换下来的旧 VPB。
+- 卸卷：FsRtlNotifyCleanupAll → 对每个 FCB 回写（可写卷）+ MmFlushImageSection + CcPurgeCacheSection
+  （期间给 open_files 加 1，防止由此触发的 close 把 VCB 删掉）→ VPB：没有文件对象引用时原地清
+  VPB_MOUNTED；否则给真实设备换上我们的备用 VPB。最后一个文件对象关闭时删 VCB。
+- 备用 VPB（vpb.c）：每个都登记（设备、原 VPB）。拆除时备用 VPB 还没被挂载就把原 VPB 换回并释放备用；
+  已被新挂载占用则保留原 VPB，卸载时（已无卷）统一换回。否则 Verifier 卸载时报 0xC4/0x62。
 - 只读卷（InPlaceWrite=0）：写类请求返回 STATUS_MEDIA_WRITE_PROTECTED，卷属性带 FILE_READ_ONLY_VOLUME；
   `System Volume Information` 的创建请求被拒是正常日志。
 
