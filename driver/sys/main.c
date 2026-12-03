@@ -54,26 +54,36 @@ static NTSTATUS prepare_unload(void)
         return STATUS_DEVICE_BUSY;
     }
     f2fs_unload_continue();
-    return STATUS_SUCCESS;
+    return g_f2fs.devices_deleted ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
 }
 
 /*
- * Once an unload was requested and no volume is left: delete the control and file system devices (once).
- * Their pointers stay valid for dispatch until the last reference goes (an open f2fsctl handle).
+ * Once an unload was requested and no volume is left: delete the control and file system devices (once),
+ * unless a spare VPB is still in use (then a later f2fsctl unload tries again). Their pointers stay valid
+ * for dispatch until the last reference goes (an open f2fsctl handle).
  */
 void f2fs_unload_continue(void)
 {
     UNICODE_STRING link = RTL_CONSTANT_STRING(F2FS_CTL_SYMLINK_NAME);
+    ULONG left;
 
-    if (!g_f2fs.unload_requested || g_f2fs.mounted_volumes)
+    if (!g_f2fs.unload_requested || g_f2fs.mounted_volumes || g_f2fs.devices_deleted)
         return;
-    if (InterlockedExchange8((volatile CHAR *)&g_f2fs.devices_deleted, TRUE))
-        return;
-    f2fs_vpb_restore_all();          /* no spare VPB of ours may outlive the driver */
-    IoDeleteSymbolicLink(&link);
-    IoDeleteDevice(g_f2fs.fs_device);
-    IoDeleteDevice(g_f2fs.ctl_device);
-    F2LOG("devices deleted: sc stop unloads the driver now");
+    if (InterlockedExchange8((volatile CHAR *)&g_f2fs.unload_busy, TRUE))
+        return;                      /* another thread is at it */
+    if (!g_f2fs.devices_deleted) {
+        left = f2fs_vpb_reclaim_all();
+        if (left) {
+            F2LOG("%lu spare VPB(s) still in use: not unloadable yet, retry", left);
+        } else {
+            IoDeleteSymbolicLink(&link);
+            IoDeleteDevice(g_f2fs.fs_device);
+            IoDeleteDevice(g_f2fs.ctl_device);
+            g_f2fs.devices_deleted = TRUE;
+            F2LOG("devices deleted: sc stop unloads the driver now");
+        }
+    }
+    InterlockedExchange8((volatile CHAR *)&g_f2fs.unload_busy, FALSE);
 }
 
 static NTSTATUS ctl_device_control(PIRP irp, PIO_STACK_LOCATION sp)

@@ -92,6 +92,30 @@ static ULONG volume_write_policy(const struct f2fs_volume *vol)
     return policy;
 }
 
+/*
+ * Tell the system about a volume event (FSRTL_VOLUME_MOUNT, DISMOUNT, LOCK...), as NTFS and FAT do.
+ * Explorer caches what it learned about a drive (label, file system) and refreshes on these events
+ * only, so without them a volume it first saw unmounted stays blank there. The event needs a file
+ * object on the volume: a handle-less stream file object, closed again right away (FsContext NULL).
+ */
+static void notify_volume_event(F2FS_VCB *vcb, ULONG event)
+{
+    PFILE_OBJECT fo;
+
+    /* the stream file object takes its VPB reference on the device's current VPB: it must be ours */
+    if (vcb->real_device->Vpb != vcb->vpb)
+        return;
+    __try {
+        fo = IoCreateStreamFileObjectLite(NULL, vcb->real_device);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        fo = NULL;
+    }
+    if (!fo)
+        return;
+    FsRtlNotifyVolumeEvent(fo, event);
+    ObDereferenceObject(fo);
+}
+
 static NTSTATUS mount_volume(PIRP irp, PIO_STACK_LOCATION sp)
 {
     PDEVICE_OBJECT target = sp->Parameters.MountVolume.DeviceObject;
@@ -189,6 +213,7 @@ static NTSTATUS mount_volume(PIRP irp, PIO_STACK_LOCATION sp)
     KeLeaveCriticalRegion();
     vdo->Flags &= ~DO_DEVICE_INITIALIZING;
     InterlockedIncrement(&g_f2fs.mounted_volumes);
+    notify_volume_event(vcb, FSRTL_VOLUME_MOUNT);
     F2LOG("mounted %p: %llu blocks, features %#x, cp_ver %llu, cp flags %#x, write policy %lu, label \"%.*ws\"",
           vdo, (unsigned long long)vcb->vol.block_count, vcb->vol.features, (unsigned long long)vcb->vol.cp_ver,
           vcb->vol.ckpt_flags, vcb->write_policy, (int)(vpb->VolumeLabelLength / sizeof(WCHAR)), vpb->VolumeLabel);
@@ -257,13 +282,15 @@ void f2fs_shutdown_flush(void)
     KeLeaveCriticalRegion();
 }
 
-static void dismount(F2FS_VCB *vcb)
+static void dismount(F2FS_VCB *vcb, BOOLEAN notify)
 {
     PVPB spare;
     KIRQL irql;
 
     if (vcb->flags & VCB_DISMOUNTED)
         return;
+    if (notify)
+        notify_volume_event(vcb, FSRTL_VOLUME_DISMOUNT);
     vcb->flags |= VCB_DISMOUNTED;
     FsRtlNotifyCleanupAll(vcb->notify_sync, &vcb->notify_list);
     f2fs_vcb_flush(vcb, TRUE);
@@ -328,21 +355,24 @@ void f2fs_vcb_try_teardown(F2FS_VCB *vcb)
     if (vcb->flags & VCB_VPB_SWAPPED) {
         KIRQL irql;
         PVPB spare = vcb->spare_vpb, old = vcb->vpb;     /* the VCB goes with its device object */
-        BOOLEAN back = FALSE;
+        PDEVICE_OBJECT real = vcb->real_device;
+        BOOLEAN back = FALSE, locked = f2fs_vpb_try_lock_device(real);      /* no mount in progress */
         IoAcquireVpbSpinLock(&irql);
-        if (vcb->real_device->Vpb == spare && !(spare->Flags & VPB_MOUNTED) && spare->ReferenceCount == 0) {
+        if (locked && real->Vpb == spare && !(spare->Flags & VPB_MOUNTED) && spare->ReferenceCount == 0) {
             /* nobody mounted the spare: give the real device its VPB back */
             vcb->vpb->Flags = spare->Flags & VPB_REMOVE_PENDING;
             vcb->vpb->DeviceObject = NULL;
-            vcb->real_device->Vpb = vcb->vpb;
+            real->Vpb = vcb->vpb;
             back = TRUE;
         }
         IoReleaseVpbSpinLock(irql);
+        if (locked)
+            f2fs_vpb_unlock_device(real);
         IoDeleteDevice(vcb->volume_device);
         if (back)
             f2fs_vpb_free(spare, old);
         else
-            f2fs_vpb_park(old, spare);            /* the spare is mounted: keep the original for unload */
+            f2fs_vpb_park(old, spare);            /* the spare is (being) mounted: keep the original */
     } else {
         IoDeleteDevice(vcb->volume_device);
     }
@@ -412,7 +442,7 @@ void f2fs_dismount_all(void)
     ExReleaseResourceLite(&g_f2fs.vcbs_lock);
     KeLeaveCriticalRegion();
     for (ULONG i = 0; i < n; i++) {
-        dismount(list[i]);
+        dismount(list[i], TRUE);
         InterlockedDecrement(&list[i]->open_files);
         f2fs_vcb_try_teardown(list[i]);           /* may delete it */
     }
@@ -429,8 +459,11 @@ static NTSTATUS user_fs_request(F2FS_VCB *vcb, PIRP irp, PIO_STACK_LOCATION sp)
     case FSCTL_LOCK_VOLUME:
         if (!fcb || !f2fs_is_volume_fcb(fcb))
             return f2fs_complete(irp, STATUS_INVALID_PARAMETER, 0);
-        if ((vcb->flags & VCB_LOCKED) || vcb->open_handles > 1)
+        notify_volume_event(vcb, FSRTL_VOLUME_LOCK);
+        if ((vcb->flags & VCB_LOCKED) || vcb->open_handles > 1) {
+            notify_volume_event(vcb, FSRTL_VOLUME_LOCK_FAILED);
             return f2fs_complete(irp, STATUS_ACCESS_DENIED, 0);
+        }
         vcb->flags |= VCB_LOCKED;
         vcb->locked_by = fo;
         IoAcquireVpbSpinLock(&irql);
@@ -445,9 +478,10 @@ static NTSTATUS user_fs_request(F2FS_VCB *vcb, PIRP irp, PIO_STACK_LOCATION sp)
         IoAcquireVpbSpinLock(&irql);
         vcb->vpb->Flags &= ~VPB_LOCKED;
         IoReleaseVpbSpinLock(irql);
+        notify_volume_event(vcb, FSRTL_VOLUME_UNLOCK);
         return f2fs_complete(irp, STATUS_SUCCESS, 0);
     case FSCTL_DISMOUNT_VOLUME:
-        dismount(vcb);
+        dismount(vcb, TRUE);
         return f2fs_complete(irp, STATUS_SUCCESS, 0);
     case FSCTL_IS_VOLUME_MOUNTED:
         return f2fs_complete(irp, (vcb->flags & VCB_DISMOUNTED) ? STATUS_VOLUME_DISMOUNTED : STATUS_SUCCESS, 0);
@@ -519,7 +553,7 @@ NTSTATUS f2fs_pnp(F2FS_VCB *vcb, PIRP irp)
         break;
     case IRP_MN_REMOVE_DEVICE:
     case IRP_MN_SURPRISE_REMOVAL:
-        dismount(vcb);
+        dismount(vcb, FALSE);         /* the device is going away: no volume events */
         break;
     default:
         break;

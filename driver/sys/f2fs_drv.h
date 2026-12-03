@@ -52,6 +52,7 @@ struct f2fs_global {
     BOOLEAN shutdown_registered;
     BOOLEAN unload_requested;      /* f2fsctl unload ran: no new mounts, devices go with the last volume */
     BOOLEAN devices_deleted;       /* the control and file system devices were deleted */
+    CHAR unload_busy;              /* f2fs_unload_continue running */
     BOOLEAN trace;                 /* Trace (DWORD under the service key): log every create */
     UNICODE_STRING registry_path;  /* service key, for the InPlaceWrite value */
     ERESOURCE vcbs_lock;           /* vcbs list (shutdown flush) */
@@ -135,10 +136,12 @@ void f2fs_unload_continue(void);
 
 /* vpb.c */
 void f2fs_vpb_init(void);
+BOOLEAN f2fs_vpb_try_lock_device(PDEVICE_OBJECT real);
+void f2fs_vpb_unlock_device(PDEVICE_OBJECT real);
 PVPB f2fs_vpb_alloc_spare(PDEVICE_OBJECT real);
 void f2fs_vpb_free(PVPB vpb, PVPB heir);
 void f2fs_vpb_park(PVPB old, PVPB spare);
-void f2fs_vpb_restore_all(void);
+ULONG f2fs_vpb_reclaim_all(void);
 
 /* log.c */
 void f2fs_log_init(void);

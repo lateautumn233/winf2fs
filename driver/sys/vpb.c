@@ -3,14 +3,15 @@
  * Spare VPBs.
  *
  * Dismounting a volume while file objects still reference its VPB means giving the real device a fresh
- * VPB for the next mount (the old file objects keep routing through the old one). That spare is our pool
- * allocation, and Driver Verifier (rightly) bugchecks 0xC4/0x62 if it is still allocated when the driver
- * unloads. So every spare is recorded with the real device it went to and, once the spare gets mounted
- * and the original can no longer be put back at teardown, the original VPB as well. At unload, with no
- * volume left, the originals go back onto their devices and the spares are freed.
+ * VPB for the next mount (the old file objects keep routing through the old one). Every spare is recorded
+ * with the real device it went to and, once the spare gets mounted and the original can no longer be put
+ * back at teardown, the original VPB as well. At unload, with no volume left, the originals go back onto
+ * their devices and the spares are freed.
  *
- * VPB fields are only touched under the I/O manager's VPB spin lock; the record list has its own lock
- * and is never held together with it.
+ * A spare can only be taken back while nothing mounts it: at unload the dismount notification has just
+ * made applications reopen the volumes, so a mount (of another file system, f2fs is unregistered by then)
+ * may be in progress on it, or opens in flight may hold references on it. Unload waits for the device's
+ * DeviceLock and is refused while any spare is still in use (f2fs_vpb_reclaim_all).
  */
 #include "f2fs_drv.h"
 
@@ -28,6 +29,38 @@ void f2fs_vpb_init(void)
 {
     KeInitializeSpinLock(&g_lock);
     InitializeListHead(&g_spares);
+}
+
+/*
+ * The I/O manager holds the real device's DeviceLock across a whole mount: from reading real->Vpb into
+ * the mount IRP until IopMountInitializeVpb marks that VPB mounted. A spare that is being mounted is
+ * neither VPB_MOUNTED nor referenced yet, so putting the original VPB back in that window makes the
+ * I/O manager finish the mount on a VPB without a DeviceObject (bugcheck 0xA in IopMountInitializeVpb).
+ * Swapping back is therefore only done while holding DeviceLock; it is only tried (zero timeout), since
+ * the caller may run inside a mount on the same device. FALSE: a mount is in progress, leave the VPB.
+ */
+BOOLEAN f2fs_vpb_try_lock_device(PDEVICE_OBJECT real)
+{
+    LARGE_INTEGER zero;
+
+    zero.QuadPart = 0;
+    return KeWaitForSingleObject(&real->DeviceLock, Executive, KernelMode, FALSE, &zero) == STATUS_SUCCESS;
+}
+
+/* Wait up to 2 s for a mount in progress to finish (at PASSIVE_LEVEL; otherwise only try) */
+static BOOLEAN lock_device_wait(PDEVICE_OBJECT real)
+{
+    LARGE_INTEGER timeout;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return f2fs_vpb_try_lock_device(real);
+    timeout.QuadPart = -2000LL * 10000;
+    return KeWaitForSingleObject(&real->DeviceLock, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS;
+}
+
+void f2fs_vpb_unlock_device(PDEVICE_OBJECT real)
+{
+    KeSetEvent(&real->DeviceLock, IO_NO_INCREMENT, FALSE);
 }
 
 static struct spare_vpb *find_locked(PVPB vpb)
@@ -122,40 +155,62 @@ void f2fs_vpb_park(PVPB old, PVPB spare)
         f2fs_vpb_free(old, spare);          /* old is a spare itself: free it, pass its original on */
 }
 
-/* Unload with no volume left: give every device its own VPB back and free all spares */
-void f2fs_vpb_restore_all(void)
+/*
+ * Unload with no volume left: give every device its own VPB back and free the spares. A spare the I/O
+ * manager still uses (opens in flight hold references on it, or another file system mounted it) cannot
+ * be taken back: its record stays and the count of those is returned, and the driver must not unload yet
+ * (Driver Verifier would rightly report the spare as leaked pool, bugcheck 0xC4/0x62).
+ */
+ULONG f2fs_vpb_reclaim_all(void)
 {
-    for (;;) {
-        struct spare_vpb *s = NULL;
-        PVPB free_vpb = NULL, free_original = NULL;
-        KIRQL irql, vpb_irql;
+    LIST_ENTRY work, keep;
+    ULONG left = 0;
+    KIRQL irql;
 
-        KeAcquireSpinLock(&g_lock, &irql);
-        if (!IsListEmpty(&g_spares)) {
-            s = CONTAINING_RECORD(RemoveHeadList(&g_spares), struct spare_vpb, link);
-        }
-        KeReleaseSpinLock(&g_lock, irql);
-        if (!s)
-            return;
+    InitializeListHead(&work);
+    InitializeListHead(&keep);
+    KeAcquireSpinLock(&g_lock, &irql);
+    while (!IsListEmpty(&g_spares))
+        InsertTailList(&work, RemoveHeadList(&g_spares));
+    KeReleaseSpinLock(&g_lock, irql);
+
+    while (!IsListEmpty(&work)) {
+        struct spare_vpb *s = CONTAINING_RECORD(RemoveHeadList(&work), struct spare_vpb, link);
+        PVPB free_vpb = NULL;
+        BOOLEAN locked = lock_device_wait(s->real);
+        KIRQL vpb_irql;
+
         IoAcquireVpbSpinLock(&vpb_irql);
-        if (s->original && s->real->Vpb == s->vpb && !(s->vpb->Flags & VPB_MOUNTED) && !s->vpb->ReferenceCount) {
+        if (s->vpb->ReferenceCount || (s->vpb->Flags & VPB_MOUNTED) || !locked) {
+            /* in use: keep it */
+        } else if (s->real->Vpb != s->vpb) {
+            free_vpb = s->vpb;                       /* not on the device any more */
+        } else if (s->original) {
             s->original->Flags = s->vpb->Flags & VPB_REMOVE_PENDING;
             s->original->DeviceObject = NULL;
             s->real->Vpb = s->original;
+            s->original = NULL;
             free_vpb = s->vpb;
-        } else {
-            /* mounted by someone else meanwhile (RAW, say): the spare stays, the original is unused */
-            free_original = s->original;
-            if (s->real->Vpb != s->vpb && !s->vpb->ReferenceCount)
-                free_vpb = s->vpb;                   /* not on the device any more (cannot happen) */
         }
         IoReleaseVpbSpinLock(vpb_irql);
-        if (free_vpb)
+        if (locked)
+            f2fs_vpb_unlock_device(s->real);
+        if (free_vpb) {
+            if (s->original)
+                ExFreePool(s->original);             /* the device has another VPB: the original is unused */
             ExFreePoolWithTag(free_vpb, 'bpVF');
-        else
-            F2LOG("spare VPB %p stays on %p (mounted by someone else): it outlives the driver", s->vpb, s->real);
-        if (free_original)
-            ExFreePool(free_original);
-        ExFreePoolWithTag(s, 'bpVF');
+            ExFreePoolWithTag(s, 'bpVF');
+        } else {
+            F2LOG("spare VPB %p on %p still in use (%s, flags %#x, refs %lu, volume device %p)", s->vpb, s->real,
+                  locked ? "referenced or mounted" : "mount in progress", s->vpb->Flags, s->vpb->ReferenceCount,
+                  s->vpb->DeviceObject);
+            InsertTailList(&keep, &s->link);
+            left++;
+        }
     }
+    KeAcquireSpinLock(&g_lock, &irql);
+    while (!IsListEmpty(&keep))
+        InsertTailList(&g_spares, RemoveHeadList(&keep));
+    KeReleaseSpinLock(&g_lock, irql);
+    return left;
 }

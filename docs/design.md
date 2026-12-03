@@ -26,7 +26,7 @@ winf2fs/
   tests/image/        测试镜像生成（mkimage.sh / populate.sh / manifest.py）
   tests/host/         宿主侧核心库测试（walk.c + run.py）、写测试的宿主检查 check_write.py
   tests/guest/        客户机测试：verify.c/run.sh 只读校验、writetest.c/write.sh 原地写、exec/ 可执行文件
-  tools/              vmdisk.py（VM 挂盘）、deploy.sh（部署到客户机）
+  tools/              vmdisk.py（VM 挂盘）、deploy.sh（部署到客户机）、minidump.py（蓝屏转储）
   docs/               plan.md 计划 / progress.md 进度 / design.md 本文
   build/              产物（不入库）
 ```
@@ -99,7 +99,20 @@ winf2fs/
   （期间给 open_files 加 1，防止由此触发的 close 把 VCB 删掉）→ VPB：没有文件对象引用时原地清
   VPB_MOUNTED；否则给真实设备换上我们的备用 VPB。最后一个文件对象关闭时删 VCB。
 - 备用 VPB（vpb.c）：每个都登记（设备、原 VPB）。拆除时备用 VPB 还没被挂载就把原 VPB 换回并释放备用；
-  已被新挂载占用则保留原 VPB，卸载时（已无卷）统一换回。否则 Verifier 卸载时报 0xC4/0x62。
+  已被（或正在被）新挂载占用则保留原 VPB，卸载时（已无卷）统一换回。
+  - 换回必须先 try 拿真实设备的 `DeviceLock`（零超时）：IopMountVolume 从读 `real->Vpb` 发挂载 IRP
+    到 IopMountInitializeVpb 置 VPB_MOUNTED 全程持有它（DEVICE_OBJECT+0x118），这段时间里正在挂载的
+    备用 VPB 既没 VPB_MOUNTED 也没引用计数。不加锁换回会让 I/O 管理器在 DeviceObject 为 NULL 的 VPB
+    上收尾，蓝屏 0xA（写 0x4C，IopMountInitializeVpb）。拿不到锁就当作已被挂载处理。
+  - 卸载时备用 VPB 不一定都能收回：卸卷通知让应用（PnP 卷句柄通知）先关句柄再重开，这时 f2fs 已注销，
+    I/O 管理器拿备用 VPB 去试别的文件系统，实测 NTFS 的卷设备挂在上面、引用计数 12–14，几秒不降。
+    这块 VPB 已经归 I/O 管理器，不能释放；不收回就卸载，Verifier 报 0xC4/0x62（剩一块 0x60 字节 =
+    sizeof(VPB)）。所以 `f2fs_vpb_reclaim_all` 等 `DeviceLock`（PASSIVE 下最多 2 s）后能收的收，
+    收不了的记录保留、`f2fsctl unload` 返回 BUSY、设备不删；`deploy.sh` 每秒重试 10 次，仍不行就重启。
+    注意 Verifier 的导入挂钩也覆盖 `MmGetSystemRoutineAddress`，绕过分配统计行不通（也不该这样做）。
+- 卷事件：挂载、卸卷、锁 / 锁失败 / 解锁时用 `IoCreateStreamFileObjectLite` 建一个流文件对象调
+  `FsRtlNotifyVolumeEvent`（只在真实设备当前 VPB 就是本卷的时候，流文件对象会引用设备当前的 VPB）。
+  Explorer 缓存卷标和文件系统名，只在收到这些事件时刷新：不发的话属性页里卷标和"文件系统"一直空白。
 - 只读卷（InPlaceWrite=0）：写类请求返回 STATUS_MEDIA_WRITE_PROTECTED，卷属性带 FILE_READ_ONLY_VOLUME；
   `System Volume Information` 的创建请求被拒是正常日志。
 
@@ -142,6 +155,9 @@ winf2fs/
 - 客户机校验：`tests/guest/run.sh` 编 verify.exe、把清单转成 TSV 拷进客户机、按卷标找盘符逐项比对；
   `VERIFY_VERBOSE=1 VERIFY_TAIL="n +1"` 逐项打印，用来定位挂起的条目。
 - Driver Verifier：`VERIFIER=1 tools/deploy.sh`；池统计用 `verifier /query`，稳态应只剩真实设备上的
-  备用 VPB（每卷 96 字节）。
+  备用 VPB（每个 0x60 字节）。
+- 卸卷 / 重挂压力：`tests/guest/remount-stress.ps1`（拷到客户机执行），每轮卸下 D:/E: 后立刻访问。
+- 蓝屏分析：`tools/minidump.py C:\Windows\Minidump 里拉回的 .dmp` 打印停止码、故障地址和栈上落在
+  驱动映像内的地址（模块+偏移），ntoskrnl 偏移再用 IDA 打开 `build/re/ntoskrnl.exe` 对函数。
 - 挂起排查：guest 里线程卡在 Wait/Executive 且杀不掉时，用 PowerShell `Start-Job` + `Wait-Job -Timeout`
   分步试（目录、打开、缓存读、非缓存读、裸盘读），能很快区分是锁、分页 I/O 还是磁盘。

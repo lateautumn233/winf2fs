@@ -63,7 +63,7 @@ static int cmd_unload(HANDLE h)
 
     cmd_log(h, 0);
     if (!ok) {
-        fprintf(stderr, "IOCTL_F2FS_PREPARE_UNLOAD failed: %lu (files still open on a volume?)\n", err);
+        fprintf(stderr, "IOCTL_F2FS_PREPARE_UNLOAD failed: %lu (files still open on a volume, or a spare VPB still in use: see the log)\n", err);
         return 1;
     }
     printf("ready: run \"sc stop f2fs\"\n");

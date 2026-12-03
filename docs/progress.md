@@ -4,6 +4,21 @@
 
 ## 2026-12-04
 
+### Explorer 卷属性空白 + 由此暴露的两个蓝屏 —— 已修复
+- 现象：D: 属性页容量正确，卷标框和"文件系统"空白。`GetVolumeInformationW` 本身正常，是 Explorer
+  缓存了旧信息。修法：挂载 / 卸卷 / 锁卷时发 `FsRtlNotifyVolumeEvent`（NTFS、FAT 同样做法），
+  之后属性页显示 f2fs-phone / F2FS。
+- 卷事件让挂载变慢、卸卷后应用会立刻重开卷，Verifier 下随即两种蓝屏：
+  - 0xA（写 0x4C，IopMountInitializeVpb）两次：拆除旧 VCB 时把原 VPB 换回真实设备，正好撞上新卷在
+    备用 VPB 上挂载（还没 VPB_MOUNTED）。改为先 try 拿真实设备 `DeviceLock` 再换，拿不到就保留到卸载。
+  - 卸载时 0xC4/0x62（1–2 块 0x60 字节 = VPB）：f2fs 注销后应用因卸卷通知重开卷，备用 VPB 被 NTFS 的
+    卷设备拿去试挂（引用 12–14），收不回来。改为收不回就拒绝卸载（`f2fsctl unload` 返回 BUSY、
+    日志说明哪个 VPB 在用），`deploy.sh` 重试后仍不行就重启。用 MmGetSystemRoutineAddress 取分配函数
+    绕开 Verifier 的尝试无效（它也被挂钩），已放弃。
+- Verifier 下：60 次卸卷后立刻访问无蓝屏；无压力直接卸载成功；压力后卸载成功（重试一次后收回）或被拒，
+  均无蓝屏；换回新镜像后只读校验 3370 / 3373 项全过、exec 正常；Explorer / Shell 显示 f2fs-phone、F2FS。
+- 新增 `tools/minidump.py`（读三角转储）、`tests/guest/remount-stress.ps1`。
+
 ### 驱动卸载 —— 已修复
 - 现象：`sc stop` 永远 STOP_PENDING，DriverUnload 不被调用（DriverEntry/DriverUnload 往服务键写
   `LastUnload` 证实）。二分实验：不注册文件系统能卸、只注册关机通知能卸、注册后立刻注销仍卡。
