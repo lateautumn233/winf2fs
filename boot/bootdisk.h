@@ -46,6 +46,16 @@ void bootdisk_close(struct bootdisk *bd);
 /* Read len bytes of the virtual disk at offset (both multiples of sector_size) */
 int bootdisk_read(struct bootdisk *bd, f2fs_u64 offset, void *buf, f2fs_u64 len);
 
+#define BOOTDISK_HOLE ((f2fs_u64)-1)
+
+/*
+ * Map the virtual disk range [offset, offset + len) (sector aligned) onto the f2fs volume: *dev_off is the
+ * byte offset in the volume of its first *run bytes (0 < *run <= len), which are contiguous there, or
+ * BOOTDISK_HOLE when they are not allocated (they read as zeros and cannot be written in place).
+ * For I/O straight into the caller's pages (the kernel disk driver uses it with partial MDLs).
+ */
+int bootdisk_map(const struct bootdisk *bd, f2fs_u64 offset, f2fs_u64 len, f2fs_u64 *dev_off, f2fs_u64 *run);
+
 /* Read len bytes of the file itself at any offset (clipped to nothing: the range must lie in the file) */
 int bootdisk_read_file(struct bootdisk *bd, f2fs_u64 offset, void *buf, f2fs_u32 len);
 

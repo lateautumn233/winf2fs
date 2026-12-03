@@ -4,6 +4,7 @@
 #   ./build.sh nosign     same, unsigned (the guest refuses to load it: error 577)
 #   ./build.sh host       host tests (Linux, ASan/UBSan): core library, boot/bootdisk.c (vdcat)
 #   ./build.sh efi        build/boot/f2fsboot.efi (UEFI, AArch64; edk2 headers from $EDK2)
+#   ./build.sh vd         build/arm64/f2fsvd.sys (boot-start VHDX-on-f2fs virtual disk, signed)
 # Outputs in build/: build/arm64/{f2fs.sys,f2fs.pdb,f2fsctl.exe}, build/host/f2fs_host_test.
 # Reuses the WDK/SDK NuGet cache of win3d (unpacked by ~/crosvm/win3d/scripts/build/kmd.sh on its first run).
 set -euo pipefail
@@ -16,8 +17,10 @@ LLVM_MINGW="${LLVM_MINGW:-/opt/llvm-mingw/bin}"
 CERT_DIR="${CERT_DIR:-$HOME/crosvm/win3d/signing}"
 OUT="$ROOT/build"
 
-build_sys() {
-    local out="$OUT/arm64" obj="$OUT/arm64/obj"
+# kernel driver NAME from the given sources (extra include dirs in INCS)
+build_kernel() {
+    local name=$1; shift
+    local out="$OUT/arm64" obj="$OUT/arm64/obj-$name"
     mkdir -p "$obj"
     [[ -f "$SDK/vfs-overlay.json" ]] || { echo "WDK cache missing: run ~/crosvm/win3d/scripts/build/kmd.sh first" >&2; exit 1; }
     local cflags=(
@@ -28,10 +31,11 @@ build_sys() {
         /DPOOL_NX_OPTIN=1 /DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1 /DWINF2FS_KERNEL=1
         -Xclang -ivfsoverlay -Xclang "$SDK/vfs-overlay.json"
         /imsvc "$VINC/km" /imsvc "$VINC/km/crt" /imsvc "$VINC/shared"
-        /I "$ROOT/core" /I "$ROOT/driver/sys"
+        /I "$ROOT/core" /I "$ROOT/driver/common"
     )
+    for inc in $INCS; do cflags+=(/I "$ROOT/$inc"); done
     local objs=()
-    for src in "$ROOT"/core/*.c "$ROOT"/driver/sys/*.c; do
+    for src in "$@"; do
         local o="$obj/$(basename "${src%.c}").obj"
         clang-cl "${cflags[@]}" "$src" /Fo"$o"
         objs+=("$o")
@@ -40,10 +44,15 @@ build_sys() {
     lld-link-21 /nologo /machine:arm64 /driver /kernel /subsystem:native,10.0 /entry:DriverEntry \
         /nodefaultlib /dynamicbase /nxcompat /tsaware:no /guard:cf /opt:ref,icf /merge:.edata=.rdata /debug /release \
         /section:.text,PRE /section:.rdata,PR /section:.data,PRW /section:.pdata,PR \
-        /pdb:"$out/f2fs.pdb" /out:"$out/f2fs.sys" "${objs[@]}" \
+        /pdb:"$out/$name.pdb" /out:"$out/$name.sys" "${objs[@]}" \
         "$libdir/ntoskrnl.lib" "$libdir/hal.lib" "$libdir/libcntpr.lib"
-    echo "driver: $out/f2fs.sys"
+    echo "driver: $out/$name.sys"
 }
+
+build_sys() { INCS="driver/sys" build_kernel f2fs "$ROOT"/core/*.c "$ROOT"/driver/common/*.c "$ROOT"/driver/sys/*.c; }
+
+# f2fsvd.sys: boot-start virtual disk for a VHDX on f2fs (docs/vhdx-boot-plan.md, V3)
+build_vd() { INCS="boot boot/vd" build_kernel f2fsvd "$ROOT"/core/*.c "$ROOT"/driver/common/*.c "$ROOT"/boot/bootdisk.c "$ROOT"/boot/vd/*.c; }
 
 build_ctl() {
     local out="$OUT/arm64"
@@ -87,7 +96,7 @@ build_efi() {
 
 sign_sys() {
     command -v osslsigncode >/dev/null || { echo "osslsigncode missing: sudo apt install osslsigncode" >&2; exit 1; }
-    local sys="$OUT/arm64/f2fs.sys"
+    local sys="$OUT/arm64/${1:-f2fs}.sys"
     osslsigncode sign -pkcs12 "$CERT_DIR/host-debug.pfx" -pass "" -h sha256 -n "winf2fs" \
         -in "$sys" -out "$sys.signed" >/dev/null
     mv -f "$sys.signed" "$sys"
@@ -99,5 +108,6 @@ case "${1:-all}" in
     nosign) build_sys; build_ctl ;;
     host) build_host ;;
     efi) build_efi ;;
-    *) echo "usage: $0 [all|nosign|host|efi]" >&2; exit 1 ;;
+    vd) build_vd; sign_sys f2fsvd ;;
+    *) echo "usage: $0 [all|nosign|host|efi|vd]" >&2; exit 1 ;;
 esac

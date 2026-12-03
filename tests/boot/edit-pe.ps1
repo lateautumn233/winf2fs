@@ -4,8 +4,12 @@
 #     reset virtio-gpu and PE has no display driver for it, so the screen stays black)
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 nodebug    undo
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 show       print the BCD only
+#   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 vd -Driver C:\f2fsvd.sys
+#     install f2fsvd.sys into PE as a boot-start driver (V3: the kernel half of booting the VHDX from f2fs)
+#   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 novd       remove it again
 # The VHDX is attached through the f2fs driver's in-place writes (InPlaceWrite=1 while this runs).
-param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show')][string]$Action)
+param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show', 'vd', 'novd')][string]$Action,
+      [string]$Driver = 'C:\f2fsvd.sys', [string]$VhdxPath = '')
 $ErrorActionPreference = 'Stop'
 $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\f2fs'
 
@@ -28,17 +32,38 @@ try {
     if (-not $sys.DriveLetter) { $sys | Add-PartitionAccessPath -AssignDriveLetter; $sys = Get-Partition -DiskNumber $disk.Number -PartitionNumber $sys.PartitionNumber }
     $bcd = "$($esp.DriveLetter):\EFI\Microsoft\Boot\BCD"
     $hive = "$($sys.DriveLetter):\Windows\System32\config\SYSTEM"
-    if ($Action -ne 'show') {
+    if ($Action -in 'debug', 'nodebug') {
         $on = $Action -eq 'debug'
         bcdedit /store $bcd /set '{bootmgr}' displaybootmenu $(if ($on) { 'yes' } else { 'no' }) | Out-Null
         bcdedit /store $bcd /timeout $(if ($on) { 5 } else { 0 }) | Out-Null
         bcdedit /store $bcd /ems '{default}' $(if ($on) { 'on' } else { 'off' }) | Out-Null
         bcdedit /store $bcd /set '{default}' sos $(if ($on) { 'on' } else { 'off' }) | Out-Null
+    }
+    if ($Action -ne 'show') {
+        $sysfile = "$($sys.DriveLetter):\Windows\System32\drivers\f2fsvd.sys"
+        if ($Action -eq 'vd') { Copy-Item -Force $Driver $sysfile }
+        if ($Action -eq 'novd') { Remove-Item -Force -ErrorAction SilentlyContinue $sysfile }
         reg load HKLM\PE_SYSTEM $hive | Out-Null
         try {
-            $cc = 'HKLM\PE_SYSTEM\ControlSet001\Control\CrashControl'
-            reg add $cc /v AutoReboot /t REG_DWORD /d $(if ($on) { 0 } else { 1 }) /f | Out-Null
-            reg add $cc /v DisplayParameters /t REG_DWORD /d $(if ($on) { 1 } else { 0 }) /f | Out-Null
+            if ($Action -in 'debug', 'nodebug') {
+                $cc = 'HKLM\PE_SYSTEM\ControlSet001\Control\CrashControl'
+                reg add $cc /v AutoReboot /t REG_DWORD /d $(if ($on) { 0 } else { 1 }) /f | Out-Null
+                reg add $cc /v DisplayParameters /t REG_DWORD /d $(if ($on) { 1 } else { 0 }) /f | Out-Null
+            }
+            $svc = 'HKLM\PE_SYSTEM\ControlSet001\Services\f2fsvd'
+            if ($Action -eq 'vd') {
+                # boot-start kernel driver, loaded after the storage port and class drivers
+                reg add $svc /v Type /t REG_DWORD /d 1 /f | Out-Null
+                reg add $svc /v Start /t REG_DWORD /d 0 /f | Out-Null
+                reg add $svc /v ErrorControl /t REG_DWORD /d 1 /f | Out-Null
+                reg add $svc /v Group /t REG_SZ /d 'SCSI Class' /f | Out-Null
+                reg add $svc /v ImagePath /t REG_EXPAND_SZ /d 'System32\drivers\f2fsvd.sys' /f | Out-Null
+                reg add $svc /v DisplayName /t REG_SZ /d 'f2fs VHDX boot disk' /f | Out-Null
+                cmd /c "reg delete $svc /v Detected /f >nul 2>nul"
+                if ($VhdxPath) { reg add $svc /v VhdxPath /t REG_SZ /d $VhdxPath /f | Out-Null }
+            }
+            if ($Action -eq 'novd') { cmd /c "reg delete $svc /f >nul 2>nul" }
+            cmd /c "reg query $svc 2>nul"
         } finally {
             [gc]::Collect()
             reg unload HKLM\PE_SYSTEM | Out-Null

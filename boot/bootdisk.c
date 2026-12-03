@@ -433,6 +433,39 @@ int bootdisk_read(struct bootdisk *bd, f2fs_u64 offset, void *buf, f2fs_u64 len)
     return F2FS_OK;
 }
 
+int bootdisk_map(const struct bootdisk *bd, f2fs_u64 offset, f2fs_u64 len, f2fs_u64 *dev_off, f2fs_u64 *run)
+{
+    f2fs_u64 block, entry, file_off, n, fblk, left;
+    f2fs_u32 in;
+    const struct bootdisk_extent *e;
+
+    if (!len || (offset | len) % bd->sector_size || offset > bd->disk_size || len > bd->disk_size - offset)
+        return F2FS_EINVAL;
+    block = offset / bd->block_size;
+    in = (f2fs_u32)(offset % bd->block_size);
+    n = bd->block_size - in;
+    if (n > len)
+        n = len;
+    entry = le64((const f2fs_u8 *)&bd->bat[block + block / bd->chunk_ratio]);
+    if ((entry & 7) != BAT_FULLY_PRESENT && (entry & 7) != BAT_PARTIALLY_PRESENT) {
+        *dev_off = BOOTDISK_HOLE;
+        *run = n;
+        return F2FS_OK;
+    }
+    file_off = (entry >> 20) * MIB + in;
+    if (file_off > bd->file_size || n > bd->file_size - file_off)
+        return F2FS_ECORRUPT;
+    fblk = file_off / F2FS_BLKSIZE;
+    e = find_extent(bd, fblk);
+    if (!e)
+        return F2FS_ECORRUPT;
+    left = (e->fblk + e->count - fblk) * F2FS_BLKSIZE - file_off % F2FS_BLKSIZE;
+    *run = n < left ? n : left;
+    *dev_off = e->pblk ? ((f2fs_u64)e->pblk + (fblk - e->fblk)) * F2FS_BLKSIZE + file_off % F2FS_BLKSIZE
+                       : BOOTDISK_HOLE;
+    return F2FS_OK;
+}
+
 /* ---- open / close ---- */
 
 int bootdisk_open(struct bootdisk *bd, const struct f2fs_ops *ops, f2fs_u64 device_bytes, const char *path)

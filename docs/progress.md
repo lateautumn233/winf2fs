@@ -2,6 +2,15 @@
 
 按日期倒序追加；阶段定义见 `plan.md`，技术细节见 `design.md`。
 
+## 2026-12-04 VHDX 启动 V3：PE 桌面
+
+- 新增 f2fsvd.sys（`boot/vd/`，`./build.sh vd`）：boot-start 总线驱动，轮询磁盘找 f2fs 分区里的 /vhd/pe.vhdx，
+  报出一个 SCSI 样式的子盘交给自带的 disk.sys；SRB 读写经 bootdisk_map 用部分 MDL 直接下发到物理盘。
+- mkbootdisk 生成每个块都已分配的 VHDX（满 BAT），所有写入都是原地覆写。
+- 实测：PE 从 f2fs 上的 VHDX 启动到桌面（simplefb 显示），开机读约 0.9 GB，之后有少量写入，没有蓝屏。
+- 修掉的问题：开机阶段收不到接口到达通知（改轮询）；持 FAST_MUTEX 打开磁盘卡死；ObReferenceObjectByName 0xC0000024。
+- 待做：统计里有 1 次 SRB 错误（未记录原因）；关机后 fsck f2fs；完整 Windows。
+
 ## 2026-12-04
 
 ### VHDX 启动验证（见 vhdx-boot-plan.md）—— V0、V2 完成

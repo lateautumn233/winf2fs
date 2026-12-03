@@ -9,6 +9,7 @@
 
 #include "f2fs_core.h"
 #include "f2fs_ioctl.h"
+#include "devio.h"
 
 #define F2FS_POOL_TAG 'sf2F'
 
@@ -155,10 +156,6 @@ ULONG f2fs_log_dropped(void);
 void *f2fs_alloc(SIZE_T size);
 void f2fs_free(void *p);
 NTSTATUS f2fs_status(int core_err);
-NTSTATUS f2fs_device_read(PDEVICE_OBJECT dev, ULONGLONG offset, void *buf, ULONG len);
-NTSTATUS f2fs_device_rw_mdl(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len);
-NTSTATUS f2fs_device_flush(PDEVICE_OBJECT dev);
-NTSTATUS f2fs_device_ioctl(PDEVICE_OBJECT dev, ULONG code, void *in, ULONG in_len, void *out, ULONG out_len);
 void *f2fs_map_user_buffer(PIRP irp, ULONG len, LOCK_OPERATION op, NTSTATUS *status);
 NTSTATUS f2fs_complete(PIRP irp, NTSTATUS status, ULONG_PTR info);
 LONGLONG f2fs_nt_time(f2fs_u64 sec, f2fs_u32 nsec);

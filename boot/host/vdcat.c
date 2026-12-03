@@ -3,8 +3,10 @@
  * Host test of bootdisk.c: read the virtual disk of a VHDX stored on an f2fs volume inside a disk image,
  * the way f2fsboot.efi does, and write it out raw (compare with qemu-img convert -O raw).
  *
- *   vdcat IMAGE /path/in/f2fs.vhdx [OUT.raw]
+ *   vdcat IMAGE /path/in/f2fs.vhdx [OUT.raw [--map]]
  *
+ * --map reads through bootdisk_map() + pread at the mapped volume offsets (the kernel driver's data path)
+ * instead of bootdisk_read(): both must give the same bytes.
  * IMAGE is a GPT disk image (the first partition holding an f2fs superblock is used) or a bare f2fs volume.
  * Without OUT only the layout is printed.
  */
@@ -85,8 +87,10 @@ int main(int argc, char **argv)
     uint8_t *buf;
     int fd, out, err;
 
-    if (argc != 3 && argc != 4) {
-        fprintf(stderr, "usage: %s IMAGE /path/in/f2fs.vhdx [OUT.raw]\n", argv[0]);
+    int use_map = argc == 5 && !strcmp(argv[4], "--map");
+
+    if (argc < 3 || argc > 5 || (argc == 5 && !use_map)) {
+        fprintf(stderr, "usage: %s IMAGE /path/in/f2fs.vhdx [OUT.raw [--map]]\n", argv[0]);
         return 2;
     }
     fd = open(argv[1], O_RDONLY);
@@ -105,14 +109,30 @@ int main(int argc, char **argv)
     for (uint32_t i = 0; i < bd.ext_count && i < 8; i++)
         fprintf(stderr, "  extent %u: file block %llu -> %u, %u blocks\n", i, (unsigned long long)bd.ext[i].fblk,
                 bd.ext[i].pblk, bd.ext[i].count);
-    if (argc == 4) {
+    if (argc >= 4) {
         out = open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0644);
         buf = malloc(chunk);
         if (out < 0 || !buf)
             return 1;
         for (uint64_t off = 0; off < bd.disk_size; off += chunk) {
             uint64_t n = bd.disk_size - off < chunk ? bd.disk_size - off : chunk;
-            err = bootdisk_read(&bd, off, buf, n);
+            if (use_map) {
+                for (uint64_t done = 0; done < n;) {
+                    f2fs_u64 dev, run;
+                    err = bootdisk_map(&bd, off + done, n - done, &dev, &run);
+                    if (err)
+                        break;
+                    if (dev == BOOTDISK_HOLE)
+                        memset(buf + done, 0, run);
+                    else if (pread(fd, buf + done, run, (off_t)(p.start + dev)) != (ssize_t)run)
+                        err = F2FS_EIO;
+                    if (err)
+                        break;
+                    done += run;
+                }
+            } else {
+                err = bootdisk_read(&bd, off, buf, n);
+            }
             if (err) {
                 fprintf(stderr, "read at %llu: %s\n", (unsigned long long)off, bootdisk_strerror(err));
                 return 1;
