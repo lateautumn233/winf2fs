@@ -176,6 +176,7 @@ static NTSTATUS scsi_rw(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK srb,
     ULONG bs = disk->bd.sector_size;
     ULONGLONG lba, blocks, offset, len, done = 0, last = disk->bd.disk_size / bs;
     ULONG mdl_off;
+    UCHAR sl;
 
     switch (cdb[0]) {
     case SCSIOP_READ6:
@@ -206,6 +207,8 @@ static NTSTATUS scsi_rw(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK srb,
     if (len > srb->DataTransferLength || !irp->MdlAddress)
         return srb_illegal(irp, srb, SCSI_ADSENSE_INVALID_CDB);
     offset = lba * bs;
+    /* FUA (WRITE 10/12/16 byte 1 bit 3): the data must be on the medium when the command completes */
+    sl = write && cdb[0] != SCSIOP_WRITE6 && (cdb[1] & 0x08) ? SL_WRITE_THROUGH : 0;
     mdl_off = (ULONG)((UCHAR *)srb->DataBuffer - (UCHAR *)MmGetMdlVirtualAddress(irp->MdlAddress));
     while (done < len) {
         f2fs_u64 dev, run;
@@ -224,8 +227,8 @@ static NTSTATUS scsi_rw(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK srb,
                 return srb_done(irp, srb, SRB_STATUS_ERROR, STATUS_INSUFFICIENT_RESOURCES);
             RtlZeroMemory(buf + done, (SIZE_T)run);
         } else {
-            status = f2fs_device_rw_mdl(disk->target, write ? IRP_MJ_WRITE : IRP_MJ_READ, disk->part_start + dev,
-                                        irp->MdlAddress, mdl_off + (ULONG)done, (ULONG)run);
+            status = f2fs_device_rw_mdl_ex(disk->target, write ? IRP_MJ_WRITE : IRP_MJ_READ, disk->part_start + dev,
+                                           irp->MdlAddress, mdl_off + (ULONG)done, (ULONG)run, sl);
             if (!NT_SUCCESS(status)) {
                 VDLOG("%s at %llu (+%llu) failed %#x", write ? "write" : "read", offset + done, run, status);
                 return srb_sense(irp, srb, SCSI_SENSE_MEDIUM_ERROR, write ? SCSI_ADSENSE_NO_SENSE : 0x11, 0);
@@ -312,6 +315,7 @@ static NTSTATUS execute_scsi(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK
 
 /* SRB counters, logged at most every 2 s while there is traffic */
 static struct {
+    KSPIN_LOCK lock;              /* zero-initialized = released */
     ULONG reads, writes, other, errors;
     ULONGLONG read_bytes, write_bytes;
     LARGE_INTEGER last;
@@ -320,7 +324,13 @@ static struct {
 static void count_srb(UCHAR op, ULONG len, NTSTATUS status)
 {
     LARGE_INTEGER now;
+    ULONG reads, writes, other, errors;
+    ULONGLONG rb, wb;
+    BOOLEAN log = FALSE;
+    KIRQL irql;
 
+    KeQuerySystemTimePrecise(&now);
+    KeAcquireSpinLock(&stats.lock, &irql);
     if (op == SCSIOP_READ6 || op == SCSIOP_READ || op == SCSIOP_READ12 || op == SCSIOP_READ16) {
         stats.reads++;
         stats.read_bytes += len;
@@ -332,12 +342,16 @@ static void count_srb(UCHAR op, ULONG len, NTSTATUS status)
     }
     if (!NT_SUCCESS(status))
         stats.errors++;
-    KeQuerySystemTimePrecise(&now);
     if (now.QuadPart - stats.last.QuadPart >= 2 * 10000000LL) {
         stats.last = now;
-        VDLOG("io: %lu reads %llu KiB, %lu writes %llu KiB, %lu other, %lu errors", stats.reads,
-              stats.read_bytes >> 10, stats.writes, stats.write_bytes >> 10, stats.other, stats.errors);
+        log = TRUE;
     }
+    reads = stats.reads, writes = stats.writes, other = stats.other, errors = stats.errors;
+    rb = stats.read_bytes, wb = stats.write_bytes;
+    KeReleaseSpinLock(&stats.lock, irql);
+    if (log)                                     /* vd_log wants PASSIVE_LEVEL: outside the lock */
+        VDLOG("io: %lu reads %llu KiB, %lu writes %llu KiB, %lu other, %lu errors", reads, rb >> 10, writes,
+              wb >> 10, other, errors);
 }
 
 static VOID worker(PVOID ctx)
@@ -346,40 +360,45 @@ static VOID worker(PVOID ctx)
 
     for (;;) {
         PLIST_ENTRY e;
+        PIRP irp;
+        PSCSI_REQUEST_BLOCK srb;
         KIRQL irql;
 
-        KeWaitForSingleObject(&disk->wake, Executive, KernelMode, FALSE, NULL);
-        for (;;) {
-            PIRP irp;
-            PSCSI_REQUEST_BLOCK srb;
-
-            KeAcquireSpinLock(&disk->lock, &irql);
-            e = IsListEmpty(&disk->queue) ? NULL : RemoveHeadList(&disk->queue);
-            KeReleaseSpinLock(&disk->lock, irql);
-            if (!e)
-                break;
-            irp = CONTAINING_RECORD(e, IRP, Tail.Overlay.ListEntry);
-            srb = IoGetCurrentIrpStackLocation(irp)->Parameters.Scsi.Srb;
-            {
-                /* read before completion: the class driver may free the SRB in its completion routine */
-                BOOLEAN exec = srb->Function == SRB_FUNCTION_EXECUTE_SCSI;
-                UCHAR op = exec ? srb->Cdb[0] : SCSIOP_SYNCHRONIZE_CACHE;
-                ULONG len = srb->DataTransferLength;
-                NTSTATUS status = exec ? execute_scsi(disk, irp, srb) : scsi_flush(disk, irp, srb);
-                count_srb(op, len, status);
-            }
+        KeWaitForSingleObject(&disk->pending, Executive, KernelMode, FALSE, NULL);
+        KeAcquireSpinLock(&disk->lock, &irql);
+        e = IsListEmpty(&disk->queue) ? NULL : RemoveHeadList(&disk->queue);
+        KeReleaseSpinLock(&disk->lock, irql);
+        if (!e)
+            continue;                                /* cannot happen: one count per queued IRP */
+        irp = CONTAINING_RECORD(e, IRP, Tail.Overlay.ListEntry);
+        srb = IoGetCurrentIrpStackLocation(irp)->Parameters.Scsi.Srb;
+        {
+            /* read before completion: the class driver may free the SRB in its completion routine */
+            BOOLEAN exec = srb->Function == SRB_FUNCTION_EXECUTE_SCSI;
+            UCHAR op = exec ? srb->Cdb[0] : SCSIOP_SYNCHRONIZE_CACHE;
+            ULONG len = srb->DataTransferLength;
+            NTSTATUS status = exec ? execute_scsi(disk, irp, srb) : scsi_flush(disk, irp, srb);
+            count_srb(op, len, status);
         }
     }
 }
 
+/* The worker threads; at least one must start */
 NTSTATUS vd_disk_start_worker(struct vd_disk *disk)
 {
-    HANDLE thread;
-    NTSTATUS status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, worker, disk);
+    ULONG started = 0;
+    NTSTATUS status = STATUS_SUCCESS;
 
-    if (NT_SUCCESS(status))
+    for (ULONG i = 0; i < g_vd.workers; i++) {
+        HANDLE thread;
+        status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, worker, disk);
+        if (!NT_SUCCESS(status))
+            break;
         ZwClose(thread);
-    return status;
+        started++;
+    }
+    VDLOG("%lu worker threads", started);
+    return started ? STATUS_SUCCESS : status;
 }
 
 static NTSTATUS queue_srb(struct vd_disk *disk, PIRP irp)
@@ -390,7 +409,7 @@ static NTSTATUS queue_srb(struct vd_disk *disk, PIRP irp)
     KeAcquireSpinLock(&disk->lock, &irql);
     InsertTailList(&disk->queue, &irp->Tail.Overlay.ListEntry);
     KeReleaseSpinLock(&disk->lock, irql);
-    KeSetEvent(&disk->wake, IO_NO_INCREMENT, FALSE);
+    KeReleaseSemaphore(&disk->pending, IO_NO_INCREMENT, 1, FALSE);
     return STATUS_PENDING;
 }
 
@@ -656,7 +675,7 @@ NTSTATUS vd_disk_create(struct vd_disk **out)
     disk->self = pdo;
     KeInitializeSpinLock(&disk->lock);
     InitializeListHead(&disk->queue);
-    KeInitializeEvent(&disk->wake, SynchronizationEvent, FALSE);
+    KeInitializeSemaphore(&disk->pending, 0, MAXLONG);
     pdo->Flags |= DO_DIRECT_IO;
     *out = disk;
     return STATUS_SUCCESS;

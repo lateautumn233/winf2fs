@@ -5,6 +5,7 @@
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 nodebug    undo
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 show       print the BCD only
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 vd -Driver C:\f2fsvd.sys
+#     [-Workers N] (WorkerThreads, default 8)
 #     install f2fsvd.sys into PE as a boot-start driver (V3: the kernel half of booting the VHDX from f2fs)
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 novd       remove it again
 #   powershell -ExecutionPolicy Bypass -File edit-pe.ps1 fs -Driver C:\f2fs.sys
@@ -17,7 +18,7 @@
 #     for the touch screen, keyboard and mouse
 # The VHDX is attached through the f2fs driver's in-place writes (InPlaceWrite=1 while this runs).
 param([Parameter(Mandatory)][ValidateSet('debug', 'nodebug', 'show', 'vd', 'novd', 'driver', 'fs', 'bench')][string]$Action,
-      [string]$Driver = 'C:\f2fsvd.sys', [string]$VhdxPath = '', [string[]]$Inf = @())
+      [string]$Driver = 'C:\f2fsvd.sys', [string]$VhdxPath = '', [string[]]$Inf = @(), [int]$Workers = 0)
 $ErrorActionPreference = 'Stop'
 $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\f2fs'
 
@@ -108,6 +109,7 @@ try {
                 reg add $svc /v DisplayName /t REG_SZ /d 'f2fs VHDX boot disk' /f | Out-Null
                 cmd /c "reg delete $svc /v Detected /f >nul 2>nul"
                 if ($VhdxPath) { reg add $svc /v VhdxPath /t REG_SZ /d $VhdxPath /f | Out-Null }
+                if ($Workers) { reg add $svc /v WorkerThreads /t REG_DWORD /d $Workers /f | Out-Null }
             }
             if ($Action -eq 'novd') { cmd /c "reg delete $svc /f >nul 2>nul" }
             cmd /c "reg query $svc 2>nul"

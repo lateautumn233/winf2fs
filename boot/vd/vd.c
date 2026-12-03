@@ -348,6 +348,19 @@ static void read_config(void)
     ANSI_STRING ansi;
 
     RtlStringCbCopyA(g_vd.vhdx_path, sizeof(g_vd.vhdx_path), VD_DEFAULT_PATH);
+    g_vd.workers = VD_DEFAULT_WORKERS;
+    {
+        ULONG workers = 0;
+        RTL_QUERY_REGISTRY_TABLE t[2];
+        RtlZeroMemory(t, sizeof(t));
+        t[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+        t[0].Name = L"WorkerThreads";
+        t[0].EntryContext = &workers;
+        t[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
+        if (NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, g_vd.registry_path.Buffer, t, NULL, NULL)) &&
+            workers)
+            g_vd.workers = min(workers, VD_MAX_WORKERS);
+    }
     value.Buffer = buf;
     value.MaximumLength = sizeof(buf);
     RtlZeroMemory(table, sizeof(table));

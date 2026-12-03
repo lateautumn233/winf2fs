@@ -56,6 +56,13 @@ NTSTATUS f2fs_device_read(PDEVICE_OBJECT dev, ULONGLONG offset, void *buf, ULONG
  */
 NTSTATUS f2fs_device_rw_mdl(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len)
 {
+    return f2fs_device_rw_mdl_ex(dev, major, offset, mdl, mdl_off, len, 0);
+}
+
+/* Same, with extra stack location flags (SL_WRITE_THROUGH for a write that must reach the medium) */
+NTSTATUS f2fs_device_rw_mdl_ex(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len,
+                               UCHAR sl_flags)
+{
     KEVENT event;
     PIRP irp;
     PMDL part;
@@ -77,7 +84,7 @@ NTSTATUS f2fs_device_rw_mdl(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, P
     irp->Tail.Overlay.Thread = PsGetCurrentThread();
     sp = IoGetNextIrpStackLocation(irp);
     sp->MajorFunction = major;
-    sp->Flags = SL_OVERRIDE_VERIFY_VOLUME;
+    sp->Flags = SL_OVERRIDE_VERIFY_VOLUME | sl_flags;
     /*
      * A write to a disk range under a mounted file system is refused (STATUS_ACCESS_DENIED) without this:
      * f2fsvd.sys writes the VHDX through the disk while f2fs.sys may have the partition mounted.

@@ -29,6 +29,12 @@
 
 #define VD_TAG 'dVfF'
 #define VD_DEFAULT_PATH "/vhd/pe.vhdx"
+/*
+ * Worker threads = requests in flight on the physical disk. 8: the VM's virtio disk scales up to about
+ * queue depth 8 (4K random reads); more only queue longer below. Service value WorkerThreads, 1..16.
+ */
+#define VD_DEFAULT_WORKERS 8
+#define VD_MAX_WORKERS 16
 
 enum vd_kind { VD_BUS = 1, VD_DISK = 2 };
 
@@ -48,16 +54,17 @@ struct vd_disk {
     ULONGLONG part_bytes;
     struct bootdisk bd;
     BOOLEAN started;
-    /* SRB queue, served by one system thread at PASSIVE_LEVEL */
+    /* SRB queue, served by g_vd.workers system threads at PASSIVE_LEVEL (one semaphore count per SRB) */
     KSPIN_LOCK lock;
     LIST_ENTRY queue;
-    KEVENT wake;
+    KSEMAPHORE pending;
 };
 
 struct vd_global {
     PDRIVER_OBJECT driver;
     UNICODE_STRING registry_path;
     char vhdx_path[256];
+    ULONG workers;
     struct vd_bus *bus;
     struct vd_disk *disk;          /* set once the VHDX was found */
 };

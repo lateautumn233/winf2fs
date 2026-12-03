@@ -9,6 +9,8 @@
 NTSTATUS f2fs_device_read(PDEVICE_OBJECT dev, ULONGLONG offset, void *buf, ULONG len);
 /* Read or write through a partial MDL of an existing, already locked MDL (paging I/O safe) */
 NTSTATUS f2fs_device_rw_mdl(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len);
+NTSTATUS f2fs_device_rw_mdl_ex(PDEVICE_OBJECT dev, UCHAR major, ULONGLONG offset, PMDL mdl, ULONG mdl_off, ULONG len,
+                               UCHAR sl_flags);
 NTSTATUS f2fs_device_flush(PDEVICE_OBJECT dev);
 NTSTATUS f2fs_device_ioctl(PDEVICE_OBJECT dev, ULONG code, void *in, ULONG in_len, void *out, ULONG out_len);
 
