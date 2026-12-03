@@ -132,5 +132,4 @@
 ### 下一步
 - 计划内 P0–P4 全部完成。之后（plan.md "之后"）：手机 userdata 分区（类型 GUID 不是 Basic Data）、
   metadata 加密、原生启动链。
-- Explorer 图形界面浏览仍未看（需要看屏）。
-- 卸载 STOP_PENDING 仍未解决（见上）。
+- Explorer 界面已看（2026-12-04 截图：卷标、文件系统、容量正确）；卸载已修（2026-12-04）。
