@@ -2,7 +2,8 @@
 # winf2fs build entry point.
 #   ./build.sh            kernel driver f2fs.sys (signed with the win3d test certificate) + f2fsctl.exe
 #   ./build.sh nosign     same, unsigned (the guest refuses to load it: error 577)
-#   ./build.sh host       host test of the core library (Linux, ASan/UBSan)
+#   ./build.sh host       host tests (Linux, ASan/UBSan): core library, boot/bootdisk.c (vdcat)
+#   ./build.sh efi        build/boot/f2fsboot.efi (UEFI, AArch64; edk2 headers from $EDK2)
 # Outputs in build/: build/arm64/{f2fs.sys,f2fs.pdb,f2fsctl.exe}, build/host/f2fs_host_test.
 # Reuses the WDK/SDK NuGet cache of win3d (unpacked by ~/crosvm/win3d/scripts/build/kmd.sh on its first run).
 set -euo pipefail
@@ -58,6 +59,30 @@ build_host() {
     cc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -fno-omit-frame-pointer \
         -I "$ROOT/core" -o "$out/f2fs_host_test" "$ROOT"/core/*.c "$ROOT"/tests/host/*.c
     echo "host test: $out/f2fs_host_test"
+    cc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$ROOT/core" -I "$ROOT/boot" -o "$out/vdcat" "$ROOT"/core/*.c "$ROOT"/boot/bootdisk.c "$ROOT"/boot/host/vdcat.c
+    echo "vdcat: $out/vdcat"
+}
+
+# f2fsboot.efi: freestanding AArch64 UEFI application, edk2 MdePkg headers only (no edk2 build system)
+build_efi() {
+    local out="$OUT/boot" obj="$OUT/boot/obj"
+    local edk2="${EDK2:-$HOME/edk2-gunyah/edk2}"
+    mkdir -p "$obj"
+    local cflags=(
+        --target=aarch64-pc-windows-msvc /nologo /c /GS- /Gs1000000 /O2 /Zl /W4 -Wno-unused-parameter
+        -Wno-microsoft-anon-tag -Wno-pragma-pack -Wno-nonportable-include-path
+        /DWINF2FS_EFI=1 /I "$edk2/MdePkg/Include" /I "$edk2/MdePkg/Include/AArch64" /I "$ROOT/core" /I "$ROOT/boot"
+    )
+    local objs=()
+    for src in "$ROOT"/core/*.c "$ROOT"/boot/bootdisk.c "$ROOT"/boot/efi/*.c; do
+        local o="$obj/$(basename "${src%.c}").obj"
+        clang-cl "${cflags[@]}" "$src" /Fo"$o"
+        objs+=("$o")
+    done
+    lld-link-21 /nologo /machine:arm64 /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \
+        /out:"$out/f2fsboot.efi" "${objs[@]}"
+    echo "efi: $out/f2fsboot.efi"
 }
 
 sign_sys() {
@@ -73,5 +98,6 @@ case "${1:-all}" in
     all|sign) build_sys; build_ctl; sign_sys ;;
     nosign) build_sys; build_ctl ;;
     host) build_host ;;
-    *) echo "usage: $0 [all|nosign|host]" >&2; exit 1 ;;
+    efi) build_efi ;;
+    *) echo "usage: $0 [all|nosign|host|efi]" >&2; exit 1 ;;
 esac

@@ -4,6 +4,17 @@
 
 ## 2026-12-04
 
+### VHDX 启动验证（见 vhdx-boot-plan.md）—— V0、V2 完成
+- 启动测试盘 `tests/boot/mkbootdisk.sh`：ESP + f2fs（6 GB pinned 固定 VHDX + PE 的 ISO），推到手机后同时挂到
+  Windows VM（`vmdisk.py --disk bootdisk.img attach`）和新建的测试 VM（`tools/bootvm.py`）。
+- V0：Windows VM 里经 f2fs.sys 原地写把 WinPE 平铺装进 VHDX（DISM 展开 3 GB、加 viostor、bcdboot 自动
+  `winpe Yes`），Verifier 开着，无错误。
+- V2：`f2fsboot.efi`（`boot/efi/`，可移植层 `boot/bootdisk.c` 与宿主测试 `vdcat` 共用）在测试 VM 里找到 f2fs
+  分区、打开 VHDX（3 个区段）、装成固件 BlockIo、加载 VHDX 里 ESP 的 bootmgfw.efi；bootmgr 菜单正常，winload
+  从虚拟盘加载内核，内核起来后 0x7B INACCESSIBLE_BOOT_DEVICE（参数 2 C0000034）—— 和预期一致，UEFI 半走通。
+- 黑屏是因为 ExitBootServices 时固件 reset 了 virtio-gpu、PE 没有显示驱动；改走 EMS 串口看内核输出。
+- 下一步 V3：内核虚拟盘驱动 f2fsvd.sys。
+
 ### Explorer 卷属性空白 + 由此暴露的两个蓝屏 —— 已修复
 - 现象：D: 属性页容量正确，卷标框和"文件系统"空白。`GetVolumeInformationW` 本身正常，是 Explorer
   缓存了旧信息。修法：挂载 / 卸卷 / 锁卷时发 `FsRtlNotifyVolumeEvent`（NTFS、FAT 同样做法），
