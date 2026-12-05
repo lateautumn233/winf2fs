@@ -55,11 +55,15 @@ static NTSTATUS srb_done(PIRP irp, PSCSI_REQUEST_BLOCK srb, UCHAR srb_status, NT
     return vd_complete(irp, status, NT_SUCCESS(status) ? srb->DataTransferLength : 0);
 }
 
+/* sense key << 8 | ASC of the last CHECK CONDITION (worker threads race on it; good enough for a report) */
+static volatile USHORT last_sense;
+
 /* CHECK CONDITION with fixed-format sense data */
 static NTSTATUS srb_sense(PIRP irp, PSCSI_REQUEST_BLOCK srb, UCHAR key, UCHAR asc, UCHAR ascq)
 {
     UCHAR status = SRB_STATUS_ERROR;
 
+    last_sense = (USHORT)(key << 8 | asc);       /* reported with the io counters, see count_srb */
     srb->ScsiStatus = SCSISTAT_CHECK_CONDITION;
     srb->DataTransferLength = 0;
     if (srb->SenseInfoBuffer && srb->SenseInfoBufferLength >= FIELD_OFFSET(SENSE_DATA, AdditionalSenseCodeQualifier) + 1 &&
@@ -319,12 +323,22 @@ static struct {
     ULONG reads, writes, other, errors;
     ULONGLONG read_bytes, write_bytes;
     LARGE_INTEGER last;
+    /* the last failed SRB, printed with every counter line: a line logged on its own when it fails
+       can be lost (HeadlessDispatch drops output while SAC or another thread holds the terminal) */
+    UCHAR err_cdb[10], err_function;
+    ULONG err_len;
+    NTSTATUS err_status;
+    USHORT err_sense;
 } stats;
 
-static void count_srb(UCHAR op, ULONG len, NTSTATUS status)
+static void count_srb(UCHAR function, const UCHAR *cdb, ULONG len, NTSTATUS status)
 {
+    UCHAR op = cdb[0];
     LARGE_INTEGER now;
-    ULONG reads, writes, other, errors;
+    ULONG reads, writes, other, errors, elen;
+    UCHAR ecdb[10], efunction;
+    NTSTATUS estatus;
+    USHORT esense;
     ULONGLONG rb, wb;
     BOOLEAN log = FALSE;
     KIRQL irql;
@@ -340,18 +354,30 @@ static void count_srb(UCHAR op, ULONG len, NTSTATUS status)
     } else {
         stats.other++;
     }
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
         stats.errors++;
+        RtlCopyMemory(stats.err_cdb, cdb, sizeof(stats.err_cdb));
+        stats.err_function = function;
+        stats.err_len = len;
+        stats.err_status = status;
+        stats.err_sense = last_sense;
+    }
     if (now.QuadPart - stats.last.QuadPart >= 2 * 10000000LL) {
         stats.last = now;
         log = TRUE;
     }
     reads = stats.reads, writes = stats.writes, other = stats.other, errors = stats.errors;
     rb = stats.read_bytes, wb = stats.write_bytes;
+    RtlCopyMemory(ecdb, stats.err_cdb, sizeof(ecdb));
+    efunction = stats.err_function, elen = stats.err_len, estatus = stats.err_status, esense = stats.err_sense;
     KeReleaseSpinLock(&stats.lock, irql);
     if (log)                                     /* vd_log wants PASSIVE_LEVEL: outside the lock */
         VDLOG("io: %lu reads %llu KiB, %lu writes %llu KiB, %lu other, %lu errors", reads, rb >> 10, writes,
               wb >> 10, other, errors);
+    if (log && errors)
+        VDLOG("io: last error %#lx (sense %03x) SRB function %u len %lu CDB %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+              estatus, esense, efunction, elen, ecdb[0], ecdb[1], ecdb[2], ecdb[3], ecdb[4], ecdb[5], ecdb[6], ecdb[7],
+              ecdb[8], ecdb[9]);
 }
 
 static VOID worker(PVOID ctx)
@@ -375,10 +401,13 @@ static VOID worker(PVOID ctx)
         {
             /* read before completion: the class driver may free the SRB in its completion routine */
             BOOLEAN exec = srb->Function == SRB_FUNCTION_EXECUTE_SCSI;
-            UCHAR op = exec ? srb->Cdb[0] : SCSIOP_SYNCHRONIZE_CACHE;
+            UCHAR function = srb->Function, cdb[10] = { SCSIOP_SYNCHRONIZE_CACHE };
             ULONG len = srb->DataTransferLength;
-            NTSTATUS status = exec ? execute_scsi(disk, irp, srb) : scsi_flush(disk, irp, srb);
-            count_srb(op, len, status);
+            NTSTATUS status;
+            if (exec)
+                RtlCopyMemory(cdb, srb->Cdb, sizeof(cdb));
+            status = exec ? execute_scsi(disk, irp, srb) : scsi_flush(disk, irp, srb);
+            count_srb(function, cdb, len, status);
         }
     }
 }
