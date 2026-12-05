@@ -88,6 +88,15 @@ static NTSTATUS srb_illegal(PIRP irp, PSCSI_REQUEST_BLOCK srb, UCHAR asc)
     return srb_sense(irp, srb, SCSI_SENSE_ILLEGAL_REQUEST, asc, 0);
 }
 
+/* ILLEGAL REQUEST for something this disk does not implement (a VPD or mode page, a service action,
+   a command): the class drivers probe for these and take the answer as "absent". The IRP fails as
+   the protocol wants; the worker counts it as unsupported, not as an error. */
+static NTSTATUS srb_unsupported(PIRP irp, PSCSI_REQUEST_BLOCK srb, UCHAR asc)
+{
+    srb_sense(irp, srb, SCSI_SENSE_ILLEGAL_REQUEST, asc, 0);
+    return STATUS_NOT_SUPPORTED;
+}
+
 /* Data-in command: zero the buffer, let fill() write up to cap bytes, report the whole transfer */
 static NTSTATUS srb_data_in(PIRP irp, PSCSI_REQUEST_BLOCK srb, const UCHAR *data, ULONG len, ULONG alloc)
 {
@@ -112,7 +121,7 @@ static NTSTATUS scsi_inquiry(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK
     RtlZeroMemory(d, sizeof(d));
     if (!(cdb[1] & 1)) {
         if (cdb[2])
-            return srb_illegal(irp, srb, SCSI_ADSENSE_INVALID_CDB);
+            return srb_unsupported(irp, srb, SCSI_ADSENSE_INVALID_CDB);
         d[0] = DIRECT_ACCESS_DEVICE;
         d[2] = 5;                                   /* SPC-3 */
         d[3] = 2;                                   /* response data format */
@@ -145,7 +154,7 @@ static NTSTATUS scsi_inquiry(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK
         return srb_data_in(irp, srb, d, 8 + n, alloc);
     }
     default:
-        return srb_illegal(irp, srb, SCSI_ADSENSE_INVALID_CDB);
+        return srb_unsupported(irp, srb, SCSI_ADSENSE_INVALID_CDB);
     }
 }
 
@@ -163,7 +172,7 @@ static NTSTATUS scsi_mode_sense(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BL
         p[2] = 0x04;              /* WCE: writes may sit in the physical disk's cache, so ask for flushes */
         n += 20;
     } else if (page != 0) {
-        return srb_illegal(irp, srb, SCSI_ADSENSE_INVALID_CDB);
+        return srb_unsupported(irp, srb, SCSI_ADSENSE_INVALID_CDB);
     }
     if (ten) {
         d[0] = (UCHAR)((n - 2) >> 8);
@@ -285,7 +294,7 @@ static NTSTATUS execute_scsi(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK
         return srb_data_in(irp, srb, d, 8, 8);
     case SCSIOP_SERVICE_ACTION_IN16:
         if ((cdb[1] & 0x1F) != SERVICE_ACTION_READ_CAPACITY16)
-            return srb_illegal(irp, srb, SCSI_ADSENSE_INVALID_CDB);
+            return srb_unsupported(irp, srb, SCSI_ADSENSE_INVALID_CDB);
         put_be64(d, last);
         put_be32(d + 8, disk->bd.sector_size);
         return srb_data_in(irp, srb, d, 32, be32(cdb + 10));
@@ -311,7 +320,7 @@ static NTSTATUS execute_scsi(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK
         return scsi_flush(disk, irp, srb);
     default:
         VDLOG("unsupported CDB %02x %02x %02x", cdb[0], cdb[1], cdb[2]);
-        return srb_illegal(irp, srb, SCSI_ADSENSE_ILLEGAL_COMMAND);
+        return srb_unsupported(irp, srb, SCSI_ADSENSE_ILLEGAL_COMMAND);
     }
 }
 
@@ -320,7 +329,7 @@ static NTSTATUS execute_scsi(struct vd_disk *disk, PIRP irp, PSCSI_REQUEST_BLOCK
 /* SRB counters, logged at most every 2 s while there is traffic */
 static struct {
     KSPIN_LOCK lock;              /* zero-initialized = released */
-    ULONG reads, writes, other, errors;
+    ULONG reads, writes, other, errors, unsupported;
     ULONGLONG read_bytes, write_bytes;
     LARGE_INTEGER last;
     /* the last failed SRB, printed with every counter line: a line logged on its own when it fails
@@ -335,7 +344,7 @@ static void count_srb(UCHAR function, const UCHAR *cdb, ULONG len, NTSTATUS stat
 {
     UCHAR op = cdb[0];
     LARGE_INTEGER now;
-    ULONG reads, writes, other, errors, elen;
+    ULONG reads, writes, other, errors, unsupported, elen;
     UCHAR ecdb[10], efunction;
     NTSTATUS estatus;
     USHORT esense;
@@ -354,7 +363,9 @@ static void count_srb(UCHAR function, const UCHAR *cdb, ULONG len, NTSTATUS stat
     } else {
         stats.other++;
     }
-    if (!NT_SUCCESS(status)) {
+    if (status == STATUS_NOT_SUPPORTED) {     /* srb_unsupported: a probe answered "absent" */
+        stats.unsupported++;
+    } else if (!NT_SUCCESS(status)) {
         stats.errors++;
         RtlCopyMemory(stats.err_cdb, cdb, sizeof(stats.err_cdb));
         stats.err_function = function;
@@ -367,13 +378,14 @@ static void count_srb(UCHAR function, const UCHAR *cdb, ULONG len, NTSTATUS stat
         log = TRUE;
     }
     reads = stats.reads, writes = stats.writes, other = stats.other, errors = stats.errors;
+    unsupported = stats.unsupported;
     rb = stats.read_bytes, wb = stats.write_bytes;
     RtlCopyMemory(ecdb, stats.err_cdb, sizeof(ecdb));
     efunction = stats.err_function, elen = stats.err_len, estatus = stats.err_status, esense = stats.err_sense;
     KeReleaseSpinLock(&stats.lock, irql);
     if (log)                                     /* vd_log wants PASSIVE_LEVEL: outside the lock */
-        VDLOG("io: %lu reads %llu KiB, %lu writes %llu KiB, %lu other, %lu errors", reads, rb >> 10, writes,
-              wb >> 10, other, errors);
+        VDLOG("io: %lu reads %llu KiB, %lu writes %llu KiB, %lu other (%lu unsupported), %lu errors", reads,
+              rb >> 10, writes, wb >> 10, other, unsupported, errors);
     if (log && errors)
         VDLOG("io: last error %#lx (sense %03x) SRB function %u len %lu CDB %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
               estatus, esense, efunction, elen, ecdb[0], ecdb[1], ecdb[2], ecdb[3], ecdb[4], ecdb[5], ecdb[6], ecdb[7],
