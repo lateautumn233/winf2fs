@@ -19,6 +19,16 @@ DiskSpd（`tests/boot/bench.cmd`，-Sh 无缓存直写），PE 从 f2fs 上的 V
 - 物理盘 4K 随机读到 QD16 仍在上升（4.3k→19.7k），没有拐点；8 线程在高 QD 下可能偏少。
 - QD1 每个 IO 比物理盘多约 0.4 ms：请求交给工作线程要唤醒另一个 vCPU，Gunyah 上空闲 vCPU 唤醒本身约 0.4 ms。改成在派发线程里直接异步下发可以去掉这一跳。
 
+## 2026-12-06 开机那 1 次 SRB 错误：MODE SENSE 0x1C 探测
+
+- 现在每条 io 统计后面都会附上最后一次失败（NTSTATUS、sense、SRB function、长度、CDB）。失败当下单独打一行会丢：
+  HeadlessDispatch 在 SAC 或别的工作线程占着终端时直接丢输出，开机那 2 秒正是 SAC 打 machine-info 的时候。
+- 结果：`0xc0000185 (sense 524) SRB function 0 len 192 CDB 1a 00 1c 00 c0`，即 MODE SENSE(6) 的 0x1C 页
+  （Informational Exceptions，disk.sys 探测是否支持故障预测）。f2fsvd 只实现 Caching(0x08)/All(0x3F)，回答
+  ILLEGAL REQUEST / INVALID FIELD IN CDB，这是规范上"不支持"的标准回答，无害。
+- 这类"探测未实现功能"（VPD 页、mode 页、service action、未知命令）改为单独计入 `unsupported`，不算 errors；
+  越界 LBA、长度不符仍算错误。健康开机现在是 `(1 unsupported), 0 errors`。
+
 ## 2026-12-04 VHDX 启动 V3：PE 桌面
 
 - 新增 f2fsvd.sys（`boot/vd/`，`./build.sh vd`）：boot-start 总线驱动，轮询磁盘找 f2fs 分区里的 /vhd/pe.vhdx，
@@ -26,7 +36,7 @@ DiskSpd（`tests/boot/bench.cmd`，-Sh 无缓存直写），PE 从 f2fs 上的 V
 - mkbootdisk 生成每个块都已分配的 VHDX（满 BAT），所有写入都是原地覆写。
 - 实测：PE 从 f2fs 上的 VHDX 启动到桌面（simplefb 显示），开机读约 0.9 GB，之后有少量写入，没有蓝屏。
 - 修掉的问题：开机阶段收不到接口到达通知（改轮询）；持 FAST_MUTEX 打开磁盘卡死；ObReferenceObjectByName 0xC0000024。
-- 待做：统计里有 1 次 SRB 错误（未记录原因）；关机后 fsck f2fs；完整 Windows。
+- 待做：~~统计里有 1 次 SRB 错误（未记录原因）~~（2026-12-06 已查明，见下）；关机后 fsck f2fs；完整 Windows。
 
 ## 2026-12-04
 
