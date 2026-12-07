@@ -207,6 +207,7 @@ NTSTATUS f2fs_directory_control(F2FS_VCB *vcb, PIRP irp);
 
 /* read.c */
 NTSTATUS f2fs_irp_read(F2FS_VCB *vcb, PIRP irp);
+BOOLEAN f2fs_forward_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, ULONGLONG off, ULONG len, NTSTATUS *status);
 void f2fs_fast_io_init(void);
 
 /* info.c */

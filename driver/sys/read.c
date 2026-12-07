@@ -67,6 +67,53 @@ static NTSTATUS read_extents(F2FS_VCB *vcb, F2FS_FCB *fcb, LONGLONG off, ULONG w
     return status;
 }
 
+static NTSTATUS forward_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+
+    UNREFERENCED_PARAMETER(dev);
+    UNREFERENCED_PARAMETER(ctx);
+    if (irp->PendingReturned)
+        IoMarkIrpPending(irp);
+    /* our stack location holds the resolved file offset (f2fs_forward_noncached) */
+    if (NT_SUCCESS(irp->IoStatus.Status) && !(irp->Flags & IRP_PAGING_IO) && IoIsOperationSynchronous(irp))
+        sp->FileObject->CurrentByteOffset.QuadPart =
+            sp->Parameters.Read.ByteOffset.QuadPart + (LONGLONG)irp->IoStatus.Information;
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+/*
+ * Send a non-cached or paging request that lies in one allocated extent straight down to the device, the
+ * offset translated, and let it complete there. The other path copies block runs with a synchronous
+ * request each, so a caller with many requests in flight (vhdmp under a VHDX on this volume) got one
+ * device request per thread that happened to carry an IRP. The range must be sector aligned, end inside
+ * the file's data (whole len transferred) and already have an MDL. Returns FALSE when it does not qualify
+ * and the IRP is untouched; TRUE when the IRP went down (*status is IoCallDriver's).
+ */
+BOOLEAN f2fs_forward_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, ULONGLONG off, ULONG len, NTSTATUS *status)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp), next;
+    ULONG in_blk = (ULONG)(off % F2FS_BLKSIZE);
+    f2fs_u32 addr = 0, run = 0;
+
+    if (!irp->MdlAddress || !len || ((off | len) & (vcb->sector_size - 1)) || f2fs_is_inline(&fcb->ii))
+        return FALSE;
+    if (f2fs_fcb_bmap(vcb, fcb, off / F2FS_BLKSIZE, &addr, &run) != F2FS_OK || !addr ||
+        (ULONGLONG)run * F2FS_BLKSIZE - in_blk < len)
+        return FALSE;
+    sp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)off;      /* for forward_done (Write has the same layout) */
+    IoCopyCurrentIrpStackLocationToNext(irp);
+    next = IoGetNextIrpStackLocation(irp);
+    next->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)addr * F2FS_BLKSIZE + in_blk;
+    next->Parameters.Read.Length = len;
+    next->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+    if (sp->MajorFunction == IRP_MJ_WRITE)
+        next->Flags |= SL_FORCE_DIRECT_WRITE;   /* see f2fs_device_rw_mdl_ex */
+    IoSetCompletionRoutine(irp, forward_done, NULL, TRUE, TRUE, TRUE);
+    *status = IoCallDriver(vcb->target, irp);
+    return TRUE;
+}
+
 static NTSTATUS read_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, LONGLONG off, ULONG len, BOOLEAN paging,
                                ULONG_PTR *info)
 {
@@ -160,6 +207,9 @@ NTSTATUS f2fs_irp_read(F2FS_VCB *vcb, PIRP irp)
     if (off.QuadPart >= fcb->header.FileSize.QuadPart)
         return f2fs_complete(irp, STATUS_END_OF_FILE, 0);
 
+    if ((nocache || paging) && off.QuadPart + len <= fcb->header.FileSize.QuadPart &&
+        f2fs_forward_noncached(vcb, fcb, irp, (ULONGLONG)off.QuadPart, len, &status))
+        return status;
     if (nocache || paging)
         status = read_noncached(vcb, fcb, irp, off.QuadPart, len, paging, &info);
     else

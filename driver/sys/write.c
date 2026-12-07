@@ -72,7 +72,9 @@ static NTSTATUS write_extents(F2FS_VCB *vcb, F2FS_FCB *fcb, ULONGLONG off, ULONG
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS write_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, ULONGLONG off, ULONG len, BOOLEAN paging)
+/* *forwarded: the IRP went down to the device and must not be completed here (the result is its status) */
+static NTSTATUS write_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, ULONGLONG off, ULONG len, BOOLEAN paging,
+                                BOOLEAN *forwarded)
 {
     NTSTATUS status;
 
@@ -85,6 +87,10 @@ static NTSTATUS write_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, ULONGLON
         where.QuadPart = (LONGLONG)off;
         CcFlushCache(&fcb->section, &where, len, &iosb);
         CcPurgeCacheSection(&fcb->section, &where, len, FALSE);
+    }
+    if (f2fs_forward_noncached(vcb, fcb, irp, off, len, &status)) {
+        *forwarded = TRUE;
+        return status;
     }
     f2fs_map_user_buffer(irp, len, IoReadAccess, &status);      /* makes sure irp->MdlAddress exists */
     if (!NT_SUCCESS(status))
@@ -173,10 +179,14 @@ NTSTATUS f2fs_irp_write(F2FS_VCB *vcb, PIRP irp)
     /* refuse before anything is cached: a dirty page over a hole could never be written back */
     status = check_allocated(vcb, fcb, (ULONGLONG)off.QuadPart, len);
     if (NT_SUCCESS(status)) {
-        if (nocache || paging)
-            status = write_noncached(vcb, fcb, irp, (ULONGLONG)off.QuadPart, len, paging);
-        else
+        if (nocache || paging) {
+            BOOLEAN forwarded = FALSE;
+            status = write_noncached(vcb, fcb, irp, (ULONGLONG)off.QuadPart, len, paging, &forwarded);
+            if (forwarded)
+                return status;
+        } else {
             status = write_cached(fcb, fo, irp, sp, (ULONGLONG)off.QuadPart, len, write_through);
+        }
     }
     if (NT_SUCCESS(status) && (sp->MinorFunction & IRP_MN_MDL))
         return f2fs_complete(irp, status, irp->IoStatus.Information);
