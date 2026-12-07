@@ -86,7 +86,12 @@ typedef struct _F2FS_FCB {
     ULONG attributes;             /* FILE_ATTRIBUTE_* */
     ULONG reparse_tag;            /* IO_REPARSE_TAG_LX_* for non-regular, non-directory inodes */
     struct f2fs_inode_info ii;
+    FAST_MUTEX ext_mutex;         /* serializes building ext */
+    volatile LONG ext_state;      /* FCB_EXT_*: ext is usable once FCB_EXT_READY is seen */
+    struct f2fs_extents ext;      /* block map for non-cached I/O, see f2fs_fcb_bmap */
 } F2FS_FCB;
+
+enum { FCB_EXT_NONE, FCB_EXT_READY, FCB_EXT_FAILED };
 
 /* One per file object (FsContext2) */
 typedef struct _F2FS_CCB {
@@ -170,6 +175,8 @@ NTSTATUS f2fs_lookup_nt(F2FS_VCB *vcb, const struct f2fs_inode_info *dir, PCUNIC
 /* fcb.c */
 NTSTATUS f2fs_fcb_get(F2FS_VCB *vcb, f2fs_u32 ino, F2FS_FCB **out);
 void f2fs_fcb_release(F2FS_VCB *vcb, F2FS_FCB *fcb);
+/* f2fs_bmap for the I/O paths: an F2FS_ error code, same results */
+int f2fs_fcb_bmap(F2FS_VCB *vcb, F2FS_FCB *fcb, f2fs_u64 fblk, f2fs_u32 *addr, f2fs_u32 *run);
 void f2fs_fcb_init_volume(F2FS_VCB *vcb);
 void f2fs_fcb_free_volume(F2FS_VCB *vcb);
 F2FS_CCB *f2fs_ccb_alloc(PCUNICODE_STRING path);

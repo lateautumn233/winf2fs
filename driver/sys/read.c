@@ -41,7 +41,7 @@ static NTSTATUS read_extents(F2FS_VCB *vcb, F2FS_FCB *fcb, LONGLONG off, ULONG w
         } else {
             f2fs_u32 addr = 0, run = 0;
             ULONG blocks = left / F2FS_BLKSIZE, bytes;
-            int err = f2fs_bmap(&vcb->vol, &fcb->ii, at / F2FS_BLKSIZE, &addr, &run);
+            int err = f2fs_fcb_bmap(vcb, fcb, at / F2FS_BLKSIZE, &addr, &run);
             if (err) {
                 F2LOG("ino %u bmap %llu failed: %d", fcb->ii.ino, at / F2FS_BLKSIZE, err);
                 status = f2fs_status(err);

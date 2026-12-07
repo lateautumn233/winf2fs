@@ -32,7 +32,7 @@ static NTSTATUS check_allocated(F2FS_VCB *vcb, F2FS_FCB *fcb, ULONGLONG off, ULO
 
     while (blk <= last) {
         f2fs_u32 addr = 0, run = 0;
-        int err = f2fs_bmap(&vcb->vol, &fcb->ii, blk, &addr, &run);
+        int err = f2fs_fcb_bmap(vcb, fcb, blk, &addr, &run);
         if (err)
             return f2fs_status(err);
         if (!addr) {
@@ -54,7 +54,7 @@ static NTSTATUS write_extents(F2FS_VCB *vcb, F2FS_FCB *fcb, ULONGLONG off, ULONG
         ULONG in_blk = (ULONG)(at % F2FS_BLKSIZE), bytes;
         f2fs_u32 addr = 0, run = 0;
         NTSTATUS status;
-        int err = f2fs_bmap(&vcb->vol, &fcb->ii, at / F2FS_BLKSIZE, &addr, &run);
+        int err = f2fs_fcb_bmap(vcb, fcb, at / F2FS_BLKSIZE, &addr, &run);
 
         if (err)
             return f2fs_status(err);
