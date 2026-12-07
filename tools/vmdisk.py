@@ -6,6 +6,8 @@
   vmdisk.py push --gz IMG     same as push, gzip-compressed on the way (images that are mostly zeros)
   vmdisk.py pull IMG      copy the test disk from the phone to IMG (take it offline in the guest first)
   vmdisk.py attach        add "--block <test disk>,lock=false" to the Windows VM's extra_options
+  vmdisk.py attach --opts K=V[,K=V]   same, with more crosvm block options (e.g. async-executor=uring);
+                          an already attached disk keeps its place
   vmdisk.py detach        remove it again
   vmdisk.py start|stop|status
 --disk NAME (before the command) picks another disk file in the same phone folder (default f2fs-test.img),
@@ -71,15 +73,22 @@ def strip_disk(options):
     return out
 
 
-def set_disk(attach):
+def set_disk(attach, opts=''):
     ipc = ios.Ipc()
     row = vm_row(ipc)
     if row and row.get('state') != 'STOPPED':
         raise SystemExit(f'stop the VM first ({row.get("state")})')
     vm = vm_entry()
-    options = strip_disk(vm.get('extra_options', []))
-    if attach:
-        options += ['--block', disk_path() + ',lock=false']
+    old = vm.get('extra_options', [])
+    value = disk_path() + ',lock=false' + (',' + opts if opts else '')
+    at = next((i for i in range(len(old) - 1) if old[i] == '--block' and old[i + 1].split(',')[0] == disk_path()), None)
+    if attach and at is not None:
+        # keep its place: the order of the --block options is the order of the PCI slots in the guest
+        options = old[:at + 1] + [value] + old[at + 2:]
+    else:
+        options = strip_disk(old)
+        if attach:
+            options += ['--block', value]
     vm['extra_options'] = options
     replace(ipc, vm)
     print('extra_options:', options)
@@ -141,7 +150,8 @@ def main():
     pp.add_argument('--live', action='store_true',
                     help='overwrite the attached image in place (disk offline in the guest, same size)')
     pp.add_argument('--gz', action='store_true', help='compress on the way (mostly-zero images)')
-    for name in ('attach', 'detach', 'start', 'stop', 'status'):
+    sub.add_parser('attach').add_argument('--opts', default='', help='more crosvm block options, K=V[,K=V]')
+    for name in ('detach', 'start', 'stop', 'status'):
         sub.add_parser(name)
     args = p.parse_args()
     DISK_NAME = args.disk
@@ -150,7 +160,7 @@ def main():
     elif args.cmd == 'pull':
         pull(args.image)
     elif args.cmd in ('attach', 'detach'):
-        set_disk(args.cmd == 'attach')
+        set_disk(args.cmd == 'attach', getattr(args, 'opts', ''))
     else:
         control(args.cmd)
 
