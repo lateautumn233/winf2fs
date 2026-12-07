@@ -138,71 +138,6 @@ static int lookup_path(struct bootdisk *bd, const char *path, struct f2fs_inode_
     return f2fs_inode_get(vol, ino, ii);
 }
 
-static int add_extent(struct bootdisk *bd, f2fs_u32 *cap, f2fs_u64 fblk, f2fs_u32 pblk, f2fs_u32 count)
-{
-    struct bootdisk_extent *last = bd->ext_count ? &bd->ext[bd->ext_count - 1] : NULL;
-
-    if (last && last->fblk + last->count == fblk &&
-        ((!last->pblk && !pblk) || (last->pblk && pblk && last->pblk + last->count == pblk))) {
-        last->count += count;
-        return F2FS_OK;
-    }
-    if (bd->ext_count == *cap) {
-        f2fs_u32 ncap = *cap ? *cap * 2 : 64;
-        struct bootdisk_extent *n = bd->vol.ops.alloc(bd->vol.ops.ctx, ncap * (f2fs_u32)sizeof(*n));
-        if (!n)
-            return F2FS_ENOMEM;
-        if (bd->ext) {
-            copy(n, bd->ext, bd->ext_count * (f2fs_u32)sizeof(*n));
-            bd->vol.ops.free(bd->vol.ops.ctx, bd->ext);
-        }
-        bd->ext = n;
-        *cap = ncap;
-    }
-    bd->ext[bd->ext_count].fblk = fblk;
-    bd->ext[bd->ext_count].pblk = pblk;
-    bd->ext[bd->ext_count].count = count;
-    bd->ext_count++;
-    return F2FS_OK;
-}
-
-static int build_extents(struct bootdisk *bd, const struct f2fs_inode_info *ii)
-{
-    f2fs_u64 blocks = (ii->size + F2FS_BLKSIZE - 1) / F2FS_BLKSIZE, fblk = 0;
-    f2fs_u32 cap = 0;
-
-    while (fblk < blocks) {
-        f2fs_u32 addr = 0, run = 0;
-        int err = f2fs_bmap(&bd->vol, ii, fblk, &addr, &run);
-        if (err)
-            return err;
-        if (run > blocks - fblk)
-            run = (f2fs_u32)(blocks - fblk);
-        err = add_extent(bd, &cap, fblk, addr, run);
-        if (err)
-            return err;
-        fblk += run;
-    }
-    return F2FS_OK;
-}
-
-static const struct bootdisk_extent *find_extent(const struct bootdisk *bd, f2fs_u64 fblk)
-{
-    f2fs_u32 lo = 0, hi = bd->ext_count;
-
-    while (lo < hi) {
-        f2fs_u32 mid = lo + (hi - lo) / 2;
-        const struct bootdisk_extent *e = &bd->ext[mid];
-        if (fblk < e->fblk)
-            hi = mid;
-        else if (fblk >= e->fblk + e->count)
-            lo = mid + 1;
-        else
-            return e;
-    }
-    return NULL;
-}
-
 int bootdisk_read_file(struct bootdisk *bd, f2fs_u64 offset, void *buf, f2fs_u32 len)
 {
     f2fs_u8 *out = buf;
@@ -212,7 +147,7 @@ int bootdisk_read_file(struct bootdisk *bd, f2fs_u64 offset, void *buf, f2fs_u32
     while (len) {
         f2fs_u64 fblk = offset / F2FS_BLKSIZE;
         f2fs_u32 in = (f2fs_u32)(offset % F2FS_BLKSIZE), n;
-        const struct bootdisk_extent *e = find_extent(bd, fblk);
+        const struct f2fs_map_extent *e = f2fs_extents_find(&bd->ext, fblk);
         f2fs_u64 left_in_ext, phys;
         int err;
 
@@ -437,7 +372,7 @@ int bootdisk_map(const struct bootdisk *bd, f2fs_u64 offset, f2fs_u64 len, f2fs_
 {
     f2fs_u64 block, entry, file_off, n, fblk, left;
     f2fs_u32 in;
-    const struct bootdisk_extent *e;
+    const struct f2fs_map_extent *e;
 
     if (!len || (offset | len) % bd->sector_size || offset > bd->disk_size || len > bd->disk_size - offset)
         return F2FS_EINVAL;
@@ -456,7 +391,7 @@ int bootdisk_map(const struct bootdisk *bd, f2fs_u64 offset, f2fs_u64 len, f2fs_
     if (file_off > bd->file_size || n > bd->file_size - file_off)
         return F2FS_ECORRUPT;
     fblk = file_off / F2FS_BLKSIZE;
-    e = find_extent(bd, fblk);
+    e = f2fs_extents_find(&bd->ext, fblk);
     if (!e)
         return F2FS_ECORRUPT;
     left = (e->fblk + e->count - fblk) * F2FS_BLKSIZE - file_off % F2FS_BLKSIZE;
@@ -491,7 +426,7 @@ int bootdisk_open(struct bootdisk *bd, const struct f2fs_ops *ops, f2fs_u64 devi
         err = f2fs_inode_readable(&ii);
     if (!err) {
         bd->file_size = ii.size;
-        err = build_extents(bd, &ii);
+        err = f2fs_extents_build(&bd->vol, &ii, 0, &bd->ext);
     }
     f2fs_inode_put(&bd->vol, &ii);
     if (!err)
@@ -511,12 +446,10 @@ void bootdisk_close(struct bootdisk *bd)
         return;
     if (bd->bat)
         ops->free(ops->ctx, bd->bat);
-    if (bd->ext)
-        ops->free(ops->ctx, bd->ext);
+    f2fs_extents_free(&bd->vol, &bd->ext);
     if (bd->bounce)
         ops->free(ops->ctx, bd->bounce);
     bd->bat = NULL;
-    bd->ext = NULL;
     bd->bounce = NULL;
     f2fs_unmount(&bd->vol);
 }

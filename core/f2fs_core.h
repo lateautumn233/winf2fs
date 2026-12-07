@@ -106,6 +106,31 @@ int f2fs_inode_readable(const struct f2fs_inode_info *ii);
 int f2fs_bmap(struct f2fs_volume *vol, const struct f2fs_inode_info *ii, f2fs_u64 fblk,
               f2fs_u32 *addr, f2fs_u32 *run);
 
+/*
+ * A file's whole block map, built once and then searched in memory. f2fs_bmap reads the node path on every
+ * call (NAT block + node block per level: four device reads two levels down, i.e. past about 4 GB); with the
+ * map a lookup costs no I/O. Holes have pblk 0. Valid while the file's block addresses do not change.
+ */
+struct f2fs_map_extent {
+    f2fs_u64 fblk;               /* first file block */
+    f2fs_u32 pblk;               /* first volume block (0: hole) */
+    f2fs_u32 count;
+};
+
+struct f2fs_extents {
+    struct f2fs_map_extent *ext;     /* sorted by fblk, adjacent runs merged */
+    f2fs_u32 count;
+};
+
+/* Build the map of the blocks under i_size; max_extents 0 = no limit, else F2FS_EUNSUPP past it */
+int f2fs_extents_build(struct f2fs_volume *vol, const struct f2fs_inode_info *ii, f2fs_u32 max_extents,
+                       struct f2fs_extents *map);
+void f2fs_extents_free(struct f2fs_volume *vol, struct f2fs_extents *map);
+/* The extent holding fblk, or NULL past the end of the map */
+const struct f2fs_map_extent *f2fs_extents_find(const struct f2fs_extents *map, f2fs_u64 fblk);
+/* Same results as f2fs_bmap, from the map (F2FS_ECORRUPT past its end) */
+int f2fs_extents_bmap(const struct f2fs_extents *map, f2fs_u64 fblk, f2fs_u32 *addr, f2fs_u32 *run);
+
 /* Read file content (clipped to i_size); *done is the number of bytes read */
 int f2fs_read(struct f2fs_volume *vol, const struct f2fs_inode_info *ii, f2fs_u64 offset,
               void *buf, f2fs_u32 len, f2fs_u32 *done);

@@ -104,11 +104,11 @@ int main(int argc, char **argv)
         return 1;
     }
     fprintf(stderr, "file %llu bytes in %u extents; disk %llu bytes, block %u, sector %u, chunk ratio %u\n",
-            (unsigned long long)bd.file_size, bd.ext_count, (unsigned long long)bd.disk_size, bd.block_size,
+            (unsigned long long)bd.file_size, bd.ext.count, (unsigned long long)bd.disk_size, bd.block_size,
             bd.sector_size, bd.chunk_ratio);
-    for (uint32_t i = 0; i < bd.ext_count && i < 8; i++)
-        fprintf(stderr, "  extent %u: file block %llu -> %u, %u blocks\n", i, (unsigned long long)bd.ext[i].fblk,
-                bd.ext[i].pblk, bd.ext[i].count);
+    for (uint32_t i = 0; i < bd.ext.count && i < 8; i++)
+        fprintf(stderr, "  extent %u: file block %llu -> %u, %u blocks\n", i, (unsigned long long)bd.ext.ext[i].fblk,
+                bd.ext.ext[i].pblk, bd.ext.ext[i].count);
     if (argc >= 4) {
         out = open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0644);
         buf = malloc(chunk);

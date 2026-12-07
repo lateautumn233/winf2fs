@@ -18,17 +18,10 @@ enum {
     BOOTDISK_EPARENT = -102,     /* differencing disk */
 };
 
-struct bootdisk_extent {
-    f2fs_u64 fblk;               /* first file block */
-    f2fs_u32 pblk;               /* first volume block (0: hole) */
-    f2fs_u32 count;
-};
-
 struct bootdisk {
     struct f2fs_volume vol;
     f2fs_u64 file_size;
-    struct bootdisk_extent *ext;
-    f2fs_u32 ext_count;
+    struct f2fs_extents ext;
     f2fs_u8 *bounce;             /* one f2fs block */
     /* VHDX */
     f2fs_u64 disk_size;          /* virtual disk bytes */

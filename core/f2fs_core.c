@@ -581,6 +581,106 @@ int f2fs_bmap(struct f2fs_volume *vol, const struct f2fs_inode_info *ii, f2fs_u6
     return ret;
 }
 
+/* ---------- extent map ---------- */
+
+static int extents_add(struct f2fs_volume *vol, struct f2fs_extents *map, f2fs_u32 *cap, f2fs_u32 max_extents,
+                       f2fs_u64 fblk, f2fs_u32 pblk, f2fs_u32 count)
+{
+    struct f2fs_map_extent *last = map->count ? &map->ext[map->count - 1] : 0;
+
+    if (last && last->fblk + last->count == fblk &&
+        ((!last->pblk && !pblk) || (last->pblk && pblk && last->pblk + last->count == pblk))) {
+        last->count += count;
+        return F2FS_OK;
+    }
+    if (max_extents && map->count == max_extents)
+        return F2FS_EUNSUPP;
+    if (map->count == *cap) {
+        f2fs_u32 ncap = *cap ? *cap * 2 : 64;
+        struct f2fs_map_extent *n;
+        if (max_extents && ncap > max_extents)
+            ncap = max_extents;
+        n = vol_alloc(vol, ncap * (f2fs_u32)sizeof(*n));
+        if (!n)
+            return F2FS_ENOMEM;
+        if (map->ext) {
+            cpy(n, map->ext, map->count * sizeof(*n));
+            vol_free(vol, map->ext);
+        }
+        map->ext = n;
+        *cap = ncap;
+    }
+    map->ext[map->count].fblk = fblk;
+    map->ext[map->count].pblk = pblk;
+    map->ext[map->count].count = count;
+    map->count++;
+    return F2FS_OK;
+}
+
+int f2fs_extents_build(struct f2fs_volume *vol, const struct f2fs_inode_info *ii, f2fs_u32 max_extents,
+                       struct f2fs_extents *map)
+{
+    f2fs_u64 blocks = (ii->size + F2FS_BLKSIZE - 1) / F2FS_BLKSIZE, fblk = 0;
+    f2fs_u32 cap = 0;
+    int err = F2FS_OK;
+
+    map->ext = 0;
+    map->count = 0;
+    while (fblk < blocks) {
+        f2fs_u32 addr = 0, run = 0;
+        err = f2fs_bmap(vol, ii, fblk, &addr, &run);
+        if (err)
+            break;
+        if (run > blocks - fblk)
+            run = (f2fs_u32)(blocks - fblk);
+        err = extents_add(vol, map, &cap, max_extents, fblk, addr, run);
+        if (err)
+            break;
+        fblk += run;
+    }
+    if (err)
+        f2fs_extents_free(vol, map);
+    return err;
+}
+
+void f2fs_extents_free(struct f2fs_volume *vol, struct f2fs_extents *map)
+{
+    vol_free(vol, map->ext);
+    map->ext = 0;
+    map->count = 0;
+}
+
+const struct f2fs_map_extent *f2fs_extents_find(const struct f2fs_extents *map, f2fs_u64 fblk)
+{
+    f2fs_u32 lo = 0, hi = map->count;
+
+    while (lo < hi) {
+        f2fs_u32 mid = lo + (hi - lo) / 2;
+        const struct f2fs_map_extent *e = &map->ext[mid];
+        if (fblk < e->fblk)
+            hi = mid;
+        else if (fblk >= e->fblk + e->count)
+            lo = mid + 1;
+        else
+            return e;
+    }
+    return 0;
+}
+
+int f2fs_extents_bmap(const struct f2fs_extents *map, f2fs_u64 fblk, f2fs_u32 *addr, f2fs_u32 *run)
+{
+    const struct f2fs_map_extent *e = f2fs_extents_find(map, fblk);
+    f2fs_u64 left;
+
+    if (!e)
+        return F2FS_ECORRUPT;
+    left = e->fblk + e->count - fblk;
+    *addr = e->pblk ? e->pblk + (f2fs_u32)(fblk - e->fblk) : 0;
+    if (run)
+        *run = left > 0xFFFFFFFFu ? 0xFFFFFFFFu : (f2fs_u32)left;
+    return F2FS_OK;
+}
+
 /* ---------- read ---------- */
 
 int f2fs_read(struct f2fs_volume *vol, const struct f2fs_inode_info *ii, f2fs_u64 offset,

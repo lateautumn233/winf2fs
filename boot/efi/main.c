@@ -375,7 +375,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
         return st;
     }
     say("VHDX: %llu MiB virtual disk, %u-byte sectors, %u extents on f2fs\n", vd->bd.disk_size >> 20,
-        vd->bd.sector_size, vd->bd.ext_count);
+        vd->bd.sector_size, vd->bd.ext.count);
     st = install_vdisk(vd, &vhandle);
     if (st) {
         stall_and_say("cannot install the virtual disk", st);

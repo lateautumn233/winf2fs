@@ -193,7 +193,7 @@ static void try_disk(PUNICODE_STRING link)
         return;
     }
     VDLOG("VHDX: %llu MiB virtual disk, %lu-byte sectors, %lu extents", disk->bd.disk_size >> 20,
-          disk->bd.sector_size, disk->bd.ext_count);
+          disk->bd.sector_size, disk->bd.ext.count);
     g_vd.disk = disk;
     disk->self->Flags &= ~DO_DEVICE_INITIALIZING;
     IoInvalidateDeviceRelations(g_vd.bus->pdo, BusRelations);
