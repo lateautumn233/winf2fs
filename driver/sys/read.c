@@ -109,6 +109,7 @@ BOOLEAN f2fs_forward_noncached(F2FS_VCB *vcb, F2FS_FCB *fcb, PIRP irp, ULONGLONG
     next->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
     if (sp->MajorFunction == IRP_MJ_WRITE)
         next->Flags |= SL_FORCE_DIRECT_WRITE;   /* see f2fs_device_rw_mdl_ex */
+    f2fs_io_account(sp->MajorFunction == IRP_MJ_WRITE ? F2FS_IO_WRITE_FORWARDED : F2FS_IO_READ_FORWARDED, len);
     IoSetCompletionRoutine(irp, forward_done, NULL, TRUE, TRUE, TRUE);
     *status = IoCallDriver(vcb->target, irp);
     return TRUE;
@@ -207,6 +208,7 @@ NTSTATUS f2fs_irp_read(F2FS_VCB *vcb, PIRP irp)
     if (off.QuadPart >= fcb->header.FileSize.QuadPart)
         return f2fs_complete(irp, STATUS_END_OF_FILE, 0);
 
+    f2fs_io_account(paging ? F2FS_IO_READ_PAGING : nocache ? F2FS_IO_READ_NOCACHE : F2FS_IO_READ_CACHED, len);
     if ((nocache || paging) && off.QuadPart + len <= fcb->header.FileSize.QuadPart &&
         f2fs_forward_noncached(vcb, fcb, irp, (ULONGLONG)off.QuadPart, len, &status))
         return status;

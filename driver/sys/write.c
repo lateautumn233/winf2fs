@@ -177,6 +177,7 @@ NTSTATUS f2fs_irp_write(F2FS_VCB *vcb, PIRP irp)
     }
 
     /* refuse before anything is cached: a dirty page over a hole could never be written back */
+    f2fs_io_account(paging ? F2FS_IO_WRITE_PAGING : nocache ? F2FS_IO_WRITE_NOCACHE : F2FS_IO_WRITE_CACHED, len);
     status = check_allocated(vcb, fcb, (ULONGLONG)off.QuadPart, len);
     if (NT_SUCCESS(status)) {
         if (nocache || paging) {

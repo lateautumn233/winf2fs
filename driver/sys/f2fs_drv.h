@@ -44,6 +44,13 @@ enum f2fs_node_type {
 /* FCB flags */
 #define FCB_VOLUME      0x01   /* the volume itself (DASD opens) */
 
+/* Which path a read or write took (counters in g_f2fs.io_count / io_bytes) */
+enum {
+    F2FS_IO_READ_CACHED, F2FS_IO_READ_NOCACHE, F2FS_IO_READ_PAGING, F2FS_IO_READ_FORWARDED,
+    F2FS_IO_WRITE_CACHED, F2FS_IO_WRITE_NOCACHE, F2FS_IO_WRITE_PAGING, F2FS_IO_WRITE_FORWARDED,
+    F2FS_IO_KINDS
+};
+
 struct f2fs_global {
     PDRIVER_OBJECT driver;
     PDEVICE_OBJECT fs_device;      /* \F2fs, registered with IoRegisterFileSystem */
@@ -60,9 +67,17 @@ struct f2fs_global {
     LIST_ENTRY vcbs;
     FAST_IO_DISPATCH fast_io;
     CACHE_MANAGER_CALLBACKS cc_callbacks;
+    volatile LONG64 io_count[F2FS_IO_KINDS];   /* read/write requests by path, logged by IOCTL_F2FS_GET_INFO */
+    volatile LONG64 io_bytes[F2FS_IO_KINDS];
 };
 
 extern struct f2fs_global g_f2fs;
+
+static __inline void f2fs_io_account(int kind, ULONG len)
+{
+    InterlockedIncrement64(&g_f2fs.io_count[kind]);
+    InterlockedAdd64(&g_f2fs.io_bytes[kind], len);
+}
 
 typedef struct _F2FS_VCB F2FS_VCB;
 

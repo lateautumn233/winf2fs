@@ -103,6 +103,16 @@ static NTSTATUS ctl_device_control(PIRP irp, PIO_STACK_LOCATION sp)
         info->mounted_volumes = (unsigned int)g_f2fs.mounted_volumes;
         info->log_dropped = f2fs_log_dropped();
         RtlStringCbCopyA(info->build, sizeof(info->build), __DATE__ " " __TIME__);
+        F2LOG("io: read cached %lld/%lld MiB, nocache %lld/%lld MiB, paging %lld/%lld MiB, forwarded %lld/%lld MiB",
+              g_f2fs.io_count[F2FS_IO_READ_CACHED], g_f2fs.io_bytes[F2FS_IO_READ_CACHED] >> 20,
+              g_f2fs.io_count[F2FS_IO_READ_NOCACHE], g_f2fs.io_bytes[F2FS_IO_READ_NOCACHE] >> 20,
+              g_f2fs.io_count[F2FS_IO_READ_PAGING], g_f2fs.io_bytes[F2FS_IO_READ_PAGING] >> 20,
+              g_f2fs.io_count[F2FS_IO_READ_FORWARDED], g_f2fs.io_bytes[F2FS_IO_READ_FORWARDED] >> 20);
+        F2LOG("io: write cached %lld/%lld MiB, nocache %lld/%lld MiB, paging %lld/%lld MiB, forwarded %lld/%lld MiB",
+              g_f2fs.io_count[F2FS_IO_WRITE_CACHED], g_f2fs.io_bytes[F2FS_IO_WRITE_CACHED] >> 20,
+              g_f2fs.io_count[F2FS_IO_WRITE_NOCACHE], g_f2fs.io_bytes[F2FS_IO_WRITE_NOCACHE] >> 20,
+              g_f2fs.io_count[F2FS_IO_WRITE_PAGING], g_f2fs.io_bytes[F2FS_IO_WRITE_PAGING] >> 20,
+              g_f2fs.io_count[F2FS_IO_WRITE_FORWARDED], g_f2fs.io_bytes[F2FS_IO_WRITE_FORWARDED] >> 20);
         return f2fs_complete(irp, STATUS_SUCCESS, sizeof(*info));
     }
     case IOCTL_F2FS_PREPARE_UNLOAD:
